@@ -11,12 +11,13 @@ import os
 import re
 from typing import Any, Callable
 
-from . import assets, decompile
+from . import assets, brief, decompile, store, trace, visual
 from . import project as proj
 from .binary import TargetError, load
 from .disasm import (
     build_index,
     disassemble,
+    forget_index,
     function_bounds,
     function_summary,
     resolve,
@@ -388,6 +389,121 @@ def evidence_list(project: str, query: str = "") -> dict:
 def project_check(original: str, rebuild: str, cases: list[dict], timeout: float = 10,
                   project: str = "") -> dict:
     return proj.check(original, rebuild, cases, float(timeout), project)
+
+
+@tool(
+    """Give a function a meaningful name once you know what it does (and an optional note).
+    The name is saved for this program and used from then on by every tool, including decompiled
+    code and the brief. Pass an empty name to remove it. Naming functions as you go is the
+    single most useful habit when studying a stripped program.""",
+    {
+        "path": PATH,
+        "function": FUNC,
+        "name": {"type": "string", "description": "New name, e.g. update_score or Player::takeDamage. Empty removes it."},
+        "note": {"type": "string", "description": "Optional one-line description of what the function does."},
+    },
+    ["path", "function", "name"],
+)
+def binary_rename(path: str, function: str, name: str, note: str = "") -> dict:
+    t = load(path)
+    idx = build_index(t)
+    addr = resolve(t, function)
+    sec = t.section_at(addr)
+    if sec is None or not sec.executable:
+        raise TargetError(f"{addr:#x} is not code")
+    if addr not in idx.names:
+        addr = function_bounds(t, addr)[0]
+    old = idx.names.get(addr, f"sub_{addr:x}")
+    if name and name in idx.names.values() and idx.names.get(addr) != name:
+        raise TargetError(f"{name!r} is already used by another function in this program")
+    store.set_name(t, addr, name, note)
+    forget_index(t)
+    t._strmap = None  # type: ignore[attr-defined]
+    new = build_index(t).names.get(addr, f"sub_{addr:x}")
+    return {"address": hex(addr), "was": old, "now": new,
+            "named_so_far": len(store.user_names(t))}
+
+
+@tool(
+    """ONE-SHOT: study a program and write a first-draft specification. Runs the study, picks the
+    functions that matter (reachable from main, using strings, or matching `focus`), decompiles
+    them together and writes brief.md with a call map, each function's code, what is still
+    unknown, and a specification template. Returns the document. Use this first on a new
+    native program, then fill gaps with the binary_* tools.""",
+    {
+        "target": {"type": "string", "description": "Executable file, or the program's folder."},
+        "project": PROJECT,
+        "focus": {"type": "string", "description": "Optional word or regex for one feature, e.g. 'score|level' or 'save'. Matches function names and the strings code uses."},
+        "max_functions": {"type": "integer", "default": 12, "description": "How many functions to cover (up to 40)."},
+        "backend": {"type": "string", "enum": ["auto", "ghidra", "angr"], "default": "auto"},
+    },
+    ["target", "project"],
+)
+def project_brief(target: str, project: str, focus: str = "", max_functions: int = 12,
+                  backend: str = "auto") -> str:
+    out = brief.brief(target, project, focus, max_functions, backend)
+    return f"<!-- full document saved to {out['file']} -->\n{out['text']}"
+
+
+@tool(
+    """Take a screenshot of the screen or of one window, saved as a PNG. Give `command` to
+    start a program first, wait `delay` seconds for it to draw, capture, then close it. Use it
+    once on the original and once on your rebuild, then compare with visual_check.""",
+    {
+        "out": {"type": "string", "description": "Where to save the PNG."},
+        "window": {"type": "string", "description": "Part of the window title to capture. Empty = whole screen."},
+        "command": {"type": "string", "description": "Optional program to start before capturing."},
+        "delay": {"type": "number", "default": 2, "description": "Seconds to wait before capturing."},
+        "keep_running": {"type": "boolean", "default": False, "description": "Leave the started program open."},
+    },
+    ["out"],
+)
+def screen_capture(out: str, window: str = "", command: str = "", delay: float = 2,
+                   keep_running: bool = False) -> dict:
+    return visual.capture(out, window, command, delay, keep_running)
+
+
+@tool(
+    """Compare a screenshot of your rebuild with one of the original. Returns a similarity
+    score, the share of pixels that differ, and the regions that differ most with their average
+    colours, and writes a side-by-side difference image. This is the check step for games and
+    windowed programs, where project_check (text output) does not apply.""",
+    {
+        "original": {"type": "string", "description": "Screenshot of the original (PNG, JPG, BMP)."},
+        "rebuild": {"type": "string", "description": "Screenshot of your version."},
+        "out": {"type": "string", "description": "Where to save the side-by-side difference image (optional)."},
+        "tolerance": {"type": "integer", "default": 24, "description": "0-255: colour difference below this counts as the same."},
+        "grid": {"type": "integer", "default": 4, "description": "The picture is cut into grid x grid regions for the report."},
+    },
+    ["original", "rebuild"],
+)
+def visual_check(original: str, rebuild: str, out: str = "", tolerance: int = 24, grid: int = 4) -> dict:
+    return visual.compare(original, rebuild, out, tolerance, grid)
+
+
+@tool(
+    """Watch a program WHILE IT RUNS: start it (or attach to a running one by pid) and record
+    every call to the functions and imports you name, with arguments and return values. Answers
+    what static reading cannot: which code actually runs, in what order, with what values, and
+    where indirect calls go. This RUNS the program for real; use it only on software you are
+    allowed to run and instrument. Needs Frida (pip install frida).""",
+    {
+        "command": {"type": "string", "description": "Program to start, with arguments, e.g. 'C:/Games/foo/foo.exe -windowed'."},
+        "pid": {"type": "integer", "description": "Instead of command: id of an already running process."},
+        "path": {"type": "string", "description": "Executable or DLL the function names belong to. Defaults to the program in command."},
+        "functions": {"type": "array", "items": {"type": "string"}, "description": "Functions to watch: names or hex addresses from binary_functions."},
+        "imports": {"type": "array", "items": {"type": "string"}, "description": "Library functions to watch by name, e.g. ['fopen','CreateFileW','rand']."},
+        "stdin": {"type": "string", "description": "Text to type into the program after it starts."},
+        "duration": {"type": "number", "default": 5, "description": "Seconds to watch before stopping."},
+        "max_events": {"type": "integer", "default": 40, "description": "Calls recorded in full per function; later calls are only counted."},
+        "nargs": {"type": "integer", "default": 4, "description": "How many arguments to record per call."},
+    },
+    [],
+)
+def trace_run(command: str = "", pid: int = 0, path: str = "", functions: list[str] | None = None,
+              imports: list[str] | None = None, stdin: str = "", duration: float = 5,
+              max_events: int = 40, nargs: int = 4) -> dict:
+    return trace.trace(command, path, functions, imports, stdin, duration, max_events, nargs, pid)
 
 
 def call(name: str, arguments: dict[str, Any]) -> tuple[str, bool]:

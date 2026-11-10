@@ -29,7 +29,9 @@ public class ReforgeDecompile extends GhidraScript {
         decomp.openProgram(currentProgram);
         try (PrintWriter out = new PrintWriter(
                 new OutputStreamWriter(new FileOutputStream(new File(args[0])), "UTF-8"))) {
+            out.println("//@@delta " + delta);
             for (int i = 2; i < args.length; i++) {
+                out.println("//@@function " + args[i]);
                 long va = Long.decode(args[i]);
                 Address addr = currentProgram.getAddressFactory()
                         .getDefaultAddressSpace().getAddress(va + delta);

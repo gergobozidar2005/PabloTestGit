@@ -8,31 +8,51 @@ agent evidence-backed reverse-engineering tools) and
 [Craft Anything](https://github.com/storytold/craft-anything) (a study, build,
 check loop), in a form built for [OpenJarvis](https://github.com/open-jarvis/openjarvis):
 
-- **Small.** 15 tools instead of 300+, so a local model can pick the right one.
+- **Small.** 20 tools instead of 300+, so the model can pick the right one.
 - **Short answers.** Every result is paged and capped, to fit a small context window.
 - **No required extras.** Triage, strings, functions, disassembly and
-  cross-references work with two pip packages. No Ghidra, IDA or Node needed.
+  cross-references work with two pip packages. Decompiling, screenshots and
+  live tracing are optional add-ons.
 - **Any agent.** It is a standard MCP server, so it also works in Claude Code,
   Cursor and Codex.
 
 Reads Windows (`.exe`/`.dll`), Linux (ELF) and macOS (Mach-O) programs for
-x86, x86-64 and ARM64. It never runs the program it studies; only
-`project_check` executes anything, and only the commands you give it.
+x86, x86-64 and ARM64. The `binary_*` tools only read the file. Three tools
+run programs, and only the commands you give them: `project_check`,
+`screen_capture` and `trace_run`.
 
 ## Install
 
 Python 3.10 or newer.
 
+Windows (PowerShell):
+
+```powershell
+git clone https://github.com/gergobozidar2005/PabloTestGit reforge
+cd reforge
+.\install.ps1
+```
+
+Linux or macOS:
+
 ```bash
 git clone https://github.com/gergobozidar2005/PabloTestGit reforge
 cd reforge
-pip install -e .                 # core tools
-pip install -e ".[decompile]"    # optional: adds the angr decompiler (large download)
-reforge doctor                   # shows what is ready
+./install.sh
 ```
 
-Install it into the same Python environment that runs Jarvis, or note the full
-path of the `python` you used.
+Both create a private environment in `.venv`, install everything including the
+optional parts, run `reforge doctor`, and print the entry for OpenJarvis. To
+pick the parts yourself:
+
+```bash
+pip install -e .                 # core tools only
+pip install -e ".[decompile]"    # + angr decompiler (large download)
+pip install -e ".[visual]"       # + screenshots (Pillow)
+pip install -e ".[trace]"        # + live tracing (Frida)
+pip install -e ".[all]"          # everything
+reforge doctor                   # shows what is ready
+```
 
 ## Connect it to OpenJarvis
 
@@ -56,7 +76,7 @@ path of the `python` you used.
    servers = "mcp-servers.json"
    ```
 
-4. Restart Jarvis. The 15 tools below appear next to its built-in ones.
+4. Restart Jarvis. The 20 tools below appear next to its built-in ones.
 
 A ready-made example, including optional entries for REA and Craft Anything,
 is in [`integrations/openjarvis/`](integrations/openjarvis/).
@@ -65,8 +85,13 @@ For Claude Code: `claude mcp add reforge -- python -m reforge mcp`.
 
 ## What to ask Jarvis
 
-> Study `C:\Games\Foo\foo.exe` into the project folder `C:\re\foo`, then tell me
-> how scoring works.
+> Write a brief of `C:\Games\Foo\foo.exe` into `C:\re\foo`, focused on scoring,
+> then explain how scoring works.
+
+> Run `foo.exe` for ten seconds and tell me which files it opens and how often
+> `sub_401a30` is called.
+
+> Capture the original's title screen and my rebuild's, and tell me what differs.
 
 > Find where the text "Game Over" is used in `foo.exe` and explain that function.
 
@@ -77,43 +102,89 @@ For Claude Code: `claude mcp add reforge -- python -m reforge mcp`.
 
 | Step | Tools | What happens |
 |---|---|---|
-| 1. Study | `target_scan`, `project_study` | Detect the engine, compiler and packing; write `dossier.md` listing where the program starts and which functions hold its own logic. |
+| 1. Brief | `project_brief` (or `target_scan`, `project_study`) | One command: detect engine, compiler and packing, pick the functions that matter, decompile them, and write `brief.md` with a call map, the code, what is still unknown, and a specification template. |
 | 2. Dig | `binary_strings`, `binary_xrefs`, `binary_function`, `binary_decompile`, `binary_disassemble`, `binary_functions`, `binary_imports`, `binary_bytes`, `file_carve` | Follow strings and imports to the code behind a feature, then read it. |
-| 3. Record | `evidence_add`, `evidence_list` | Save each finding with the addresses that prove it. |
-| 4. Build | Jarvis' own file and code tools | The agent writes a specification from the evidence, then new code from the specification. |
-| 5. Check | `project_check` | Run original and rebuild on the same inputs; get a diff of what still differs. |
+| 3. Watch | `trace_run` | Run the program and record real calls, arguments and return values for the functions you name. |
+| 4. Record | `binary_rename`, `evidence_add`, `evidence_list` | Name functions as you understand them; save findings with the addresses that prove them. Both persist between sessions. |
+| 5. Build | Jarvis' own file and code tools | The agent writes the specification from the evidence, then new code from the specification. |
+| 6. Check | `project_check`, `screen_capture` + `visual_check` | Compare text output and exit codes, or compare screenshots for games and windowed programs. |
 
 ## The tools
 
 | Tool | Use it to |
 |---|---|
+| `project_brief` | One-shot: study the program and write a first-draft specification. `focus="score\|level"` narrows it to one feature. |
 | `target_scan` | Inventory a program folder and detect Unity, Unreal, Godot, GameMaker, Ren'Py, RPG Maker, Electron, Java and others, with the right next step for each. |
+| `project_study` | Write only the dossier (no decompiling) for a target. |
 | `binary_triage` | See format, CPU, compiler, libraries, section entropy, packing and capabilities of one executable. |
 | `binary_strings` | Search text in the executable; `referenced_only` keeps only strings the code uses. |
 | `binary_imports` | List what the program asks the operating system for. |
 | `binary_functions` | List functions, sortable by size, callers or strings used. |
 | `binary_function` | Summarise one function: what it calls, strings it uses, who calls it. |
 | `binary_disassemble` | Read a function's assembly with calls and strings named. |
-| `binary_decompile` | Get C-like pseudocode (needs angr or Ghidra). |
+| `binary_decompile` | Get C-like pseudocode (needs Ghidra or angr). |
 | `binary_xrefs` | Find every use of a function, import, address or string. |
 | `binary_bytes` | Hex dump data at an address. |
+| `binary_rename` | Give a function a name and a note. Saved per program and used by every tool afterwards, including inside decompiled code. |
 | `file_carve` | Find and extract images, audio and archives embedded in a data file. |
-| `project_study` | Write the dossier for a target into a project folder. |
+| `trace_run` | Start a program (or attach by pid) and record calls to chosen functions and imports. |
+| `screen_capture` | Screenshot the screen or one window; can start the program first and close it after. |
+| `visual_check` | Score two screenshots, list the regions that differ, write a side-by-side difference image. |
 | `evidence_add` / `evidence_list` | Keep findings with their proof. |
-| `project_check` | Compare the rebuild with the original by running both. |
+| `project_check` | Compare the rebuild with the original by running both on the same inputs. |
 
 Every tool is also a command: `reforge binary_xrefs path=game.exe target="Game Over"`.
 
 ## Decompilers
 
-`binary_decompile` tries Ghidra first, then angr.
+`binary_decompile` and `project_brief` try Ghidra first, then angr.
 
-- **angr**: `pip install angr`. Decompiles one function in a few seconds. Output
-  is rough on heavily optimised code.
-- **Ghidra**: install Ghidra and set `GHIDRA_INSTALL_DIR` to its folder. Better
-  output. The first call analyses the whole program (minutes); later calls reuse it.
+- **Ghidra** gives the best output. Install [Ghidra](https://github.com/NationalSecurityAgency/ghidra/releases)
+  (it needs Java 21) and set the environment variable `GHIDRA_INSTALL_DIR` to
+  its folder. The first request for a program starts a one-time analysis of the
+  whole file in the background: seconds for a small tool, up to an hour for a
+  large game. Until it finishes, requests are answered by angr, or with a
+  "still analysing" message; afterwards each request takes a few seconds.
+- **angr** needs no separate install (`pip install angr`). It decompiles one
+  function at a time in a few seconds with no up-front analysis, but its output
+  is rough on optimised code.
 
-Without either, `binary_disassemble` and `binary_function` still work.
+Without either, `binary_disassemble` and `binary_function` still work, and
+`project_brief` shows assembly instead of pseudocode.
+
+## Live tracing
+
+`trace_run` uses [Frida](https://frida.re). It starts the program you name (or
+attaches to a running one by pid), records each call to the functions and
+library imports you list, and returns counts, arguments, return values and the
+program's text output. Arguments that point to text are shown as text.
+
+- It runs the program for real. Use it only on software you are allowed to run
+  and instrument, and not on online games: anti-cheat systems treat
+  instrumentation as cheating.
+- Attaching to another process can need administrator rights on Windows, and on
+  Linux `kernel.yama.ptrace_scope` must allow it.
+- Function addresses come from the same file you studied, so names given with
+  `binary_rename` work here too.
+
+## Screenshots
+
+`screen_capture` and `visual_check` use Pillow. On Windows the window's client
+area is captured, so title bars and borders do not count as differences. On a
+Linux server with no monitor there is no screen to capture: run Jarvis under a
+virtual display (`xvfb-run -a jarvis ...`) and the programs it starts will draw
+there.
+
+`visual_check` compares single frames. For a game, capture both at a moment you
+can reproduce (title screen, paused level), since animation makes any two
+frames differ.
+
+## Where things are saved
+
+`~/.reforge` (override with `REFORGE_HOME`) holds the scan cache, Ghidra
+projects and the names you gave. They are keyed by the program's SHA-256, so
+they survive moving the file, and copying the folder to your Linux server
+carries your work over.
 
 ## Using it together with REA and Craft Anything
 
@@ -131,15 +202,20 @@ example config uses OpenJarvis' `include_tools` to load only the ones you name.
 ## Limits
 
 - The first question about a large program scans all its code: about 12 seconds
-  for 6 MB, about 80 seconds for 32 MB. The result is cached on disk
-  (`~/.cache/reforge`), so later sessions are instant.
+  for 6 MB, about 80 seconds for 32 MB. The result is cached on disk, so later
+  sessions are instant.
 - Packed or encrypted executables must be unpacked first; `binary_triage` says
   when that is the case.
 - Function boundaries in stripped programs are inferred and can be wrong.
 - 32-bit ARM, MIPS and other CPUs get triage and strings only.
 - `project_check` compares standard output and exit codes, which suits
-  command-line programs. It cannot judge a graphical game; for those, the
-  evidence notes and your own play-testing are the check.
+  command-line programs. `visual_check` compares still screenshots. Neither
+  can judge how a game plays; that still needs you.
+- On Windows programs without debug symbols, `main` is found by recognising the
+  C runtime's start-up code. When that fails nothing is named `main`, and
+  `project_brief` chooses functions by the strings they use instead.
+- C++ classes and virtual-method tables are not reconstructed yet; Ghidra's
+  output shows them as raw pointer arithmetic.
 - Managed code (.NET, Java, Python) is better served by a decompiler for that
   runtime; `target_scan` and `binary_triage` point this out.
 

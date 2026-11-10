@@ -7,9 +7,9 @@ on a large program is slow and later ones are instant.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import pickle
+import re
 from bisect import bisect_right
 from dataclasses import dataclass, field
 
@@ -17,6 +17,7 @@ import capstone
 from capstone import arm64_const as A64
 from capstone import x86_const as X86
 
+from . import store
 from .binary import Target, TargetError
 
 MAX_CODE_BYTES = 96 * 1024 * 1024
@@ -100,13 +101,24 @@ def _refs(t: Target, insn) -> tuple[int | None, int | None, int | None]:
     return call, via, data
 
 
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 
 
 def _index_file(t: Target) -> str:
-    base = os.environ.get("REFORGE_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "reforge")
-    digest = hashlib.sha256(t.data).hexdigest()[:32]
-    return os.path.join(base, "index", f"{digest}.v{INDEX_VERSION}.pickle")
+    return os.path.join(store.home("index"), f"{store.digest(t)[:32]}.v{INDEX_VERSION}.pickle")
+
+
+def apply_user_names(t: Target, idx: Index) -> None:
+    """Lay the names given with binary_rename over the automatic ones."""
+    for addr, entry in store.user_names(t).items():
+        if addr not in idx.names:
+            idx.starts = sorted({*idx.starts, addr})
+        idx.names[addr] = entry["name"]
+
+
+def forget_index(t: Target) -> None:
+    """Drop the in-memory index so the next query reloads it (after a name is removed)."""
+    t._index = None  # type: ignore[attr-defined]
 
 
 def build_index(t: Target) -> Index:
@@ -119,12 +131,12 @@ def build_index(t: Target) -> Index:
         with open(path, "rb") as fh:
             idx = pickle.load(fh)
         if isinstance(idx, Index):
+            apply_user_names(t, idx)
             t._index = idx  # type: ignore[attr-defined]
             return idx
     except Exception:
         pass  # missing or unreadable cache: rebuild
     idx = _scan(t)
-    t._index = idx  # type: ignore[attr-defined]
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
@@ -133,6 +145,8 @@ def build_index(t: Target) -> Index:
         os.replace(tmp, path)
     except OSError:
         pass  # the cache is an optimisation only
+    apply_user_names(t, idx)
+    t._index = idx  # type: ignore[attr-defined]
     return idx
 
 
@@ -256,15 +270,16 @@ def _collect_functions(t: Target, idx: Index) -> None:
         names.setdefault(addr, f"sub_{addr:x}")
     for addr, imp in idx.thunks.items():
         names[addr] = f"{imp}@stub"
-    if t.section_at(t.entry) is not None:
-        if names.get(t.entry, "sub_").startswith("sub_"):
-            names[t.entry] = "entry"
-        main = _find_main(t)
-        if main is not None and names.get(main, "sub_").startswith("sub_"):
-            names[main] = "main"
+    if t.section_at(t.entry) is not None and names.get(t.entry, "sub_").startswith("sub_"):
+        names[t.entry] = "entry"
     idx.names = names
     idx.sizes = sizes
     idx.starts = sorted(names)
+    if t.section_at(t.entry) is not None and "main" not in names.values():
+        main = _find_main(t) if t.fmt == "elf" else _find_main_windows(t, idx)
+        if main is not None and names.get(main, "sub_").startswith("sub_"):
+            names[main] = "main"
+            idx.starts = sorted(names)
 
 
 def _find_main(t: Target) -> int | None:
@@ -284,6 +299,51 @@ def _find_main(t: Target) -> int | None:
                 candidate = insn.address + insn.size + ops[1].mem.disp
             elif insn.id == X86.X86_INS_MOV and ops[1].type == X86.X86_OP_IMM:
                 candidate = ops[1].imm
+    return None
+
+
+_EXIT = re.compile(r"(^|!)(exit|_exit|_cexit|_c_exit|ExitProcess|quick_exit)@stub$")
+
+
+def _find_main_windows(t: Target, idx: Index) -> int | None:
+    """The C runtime start-up loads argc/argv/envp, calls main, then calls exit.
+
+    Follow the entry point a couple of jumps deep and look for that shape. This
+    is a guess from code layout: when it finds nothing, no function is named main.
+    """
+    if t.fmt != "pe" or t.arch not in ("x86_64", "x86"):
+        return None
+    t._index = idx  # type: ignore[attr-defined]  (function_bounds needs it mid-build)
+    try:
+        todo, seen = [t.entry], set()
+        while todo and len(seen) < 6:
+            start, end = function_bounds(t, todo.pop(0))
+            if start in seen:
+                continue
+            seen.add(start)
+            lines, _ = disassemble(t, start, end, max_insns=1500)
+            for i, ln in enumerate(lines):
+                op, _, arg = ln.text.partition(" ")
+                if op not in ("call", "jmp") or not re.fullmatch(r"0x[0-9a-f]+", arg):
+                    continue
+                target = int(arg, 16)
+                if idx.names.get(target, "").endswith("@stub") or target not in idx.names:
+                    continue
+                before = [x.text for x in lines[max(0, i - 5) : i]]
+                if t.bits == 64:
+                    loads = any(b.startswith(("mov rdx,", "mov edx,", "lea rdx,")) for b in before) \
+                        and any(b.startswith(("mov r8,", "mov r8d,", "lea r8,")) for b in before)
+                else:
+                    loads = sum(b.startswith(("push ", "mov dword ptr [esp")) for b in before) >= 3
+                exits = any(x.call and _EXIT.search(x.call) for x in lines[i + 1 : i + 40])
+                if op == "call" and loads and exits:
+                    return target
+                if len(seen) + len(todo) < 6:
+                    todo.append(target)
+    except TargetError:
+        pass
+    finally:
+        t._index = None  # type: ignore[attr-defined]
     return None
 
 

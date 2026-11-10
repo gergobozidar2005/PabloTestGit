@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import sys
 
-from . import __version__, decompile
+from . import __version__, decompile, store
 from .tools import TOOLS, call
 
 USAGE = """reforge {version}
@@ -38,6 +40,8 @@ def main(argv: list[str] | None = None) -> int:
 
         serve()
         return 0
+    if cmd == "_ghidra_import":  # internal: background worker started by the decompiler
+        return decompile.ghidra_import(*args[1:4])
     if cmd == "tools":
         for name, spec in TOOLS.items():
             print(f"{name}\n    {spec['description']}\n")
@@ -48,6 +52,11 @@ def main(argv: list[str] | None = None) -> int:
         print("core analysis (triage, strings, functions, disassembly, xrefs): ready")
         print(f"decompiler, Ghidra: {have['ghidra'] or 'not found (optional; set GHIDRA_INSTALL_DIR)'}")
         print(f"decompiler, angr:   {have['angr'] or 'not installed (optional; pip install angr)'}")
+        for label, module, hint in (("screenshots (visual_check)", "PIL", "pip install pillow"),
+                                    ("live tracing (trace_run)", "frida", "pip install frida")):
+            found = importlib.util.find_spec(module) is not None
+            print(f"{label}: {'ready' if found else 'not installed (optional; ' + hint + ')'}")
+        print(f"saved names and caches: {store.home()}")
         return 0
     if cmd == "jarvis-config":
         print(json.dumps([{"name": "reforge", "command": sys.executable, "args": ["-m", "reforge", "mcp"]}], indent=2))
@@ -64,6 +73,10 @@ def main(argv: list[str] | None = None) -> int:
         params[key.lstrip("-")] = _value(raw)
     text, is_error = call(cmd, params)
     print(text, file=sys.stderr if is_error else sys.stdout)
+    if "frida" in sys.modules:  # its helper threads make a normal interpreter exit noisy
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1 if is_error else 0)
     return 1 if is_error else 0
 
 

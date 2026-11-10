@@ -14,6 +14,9 @@
 
 3. Restart Jarvis.
 
+To use Ghidra, set `GHIDRA_INSTALL_DIR` in the environment Jarvis starts from
+(on Windows: System Properties, Environment Variables), then restart Jarvis.
+
 `mcp-servers.with-rea-and-craft.example.json` shows how to add REA and Craft
 Anything beside reforge. Replace the paths and the `include_tools` lists with
 real values first: list each server's tool names with its own CLI, pick the few

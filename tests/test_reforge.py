@@ -18,8 +18,8 @@ LINUX = os.path.join(FIX, "guess_linux_x64")
 WINDOWS = os.path.join(FIX, "guess_windows_x64.exe")
 
 
-def run(name, **args):
-    text, is_error = call(name, args)
+def run(tool_name, **args):
+    text, is_error = call(tool_name, args)
     assert not is_error, text
     try:
         return json.loads(text)
@@ -214,7 +214,7 @@ def test_server_speaks_mcp_over_stdio():
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5, None]
     assert replies[0]["result"]["protocolVersion"] == "2025-03-26"
     names = [t["name"] for t in replies[1]["result"]["tools"]]
-    assert names == list(TOOLS) and len(names) == 15
+    assert names == list(TOOLS) and len(names) == 20
     assert all(t["inputSchema"]["type"] == "object" and t["description"] for t in replies[1]["result"]["tools"])
     assert json.loads(replies[2]["result"]["content"][0]["text"])["format"] == "elf"
     assert replies[3]["result"]["isError"] is True
@@ -228,3 +228,99 @@ def test_target_cache_reloads_when_the_file_changes(tmp_path):
     assert load(str(copy)) is first
     os.utime(copy, (1, 1))
     assert load(str(copy)) is not first
+
+
+# -- 0.2: naming, brief, screenshots, tracing, Ghidra -------------------------
+
+
+def test_windows_main_is_found_from_the_startup_code():
+    summary = run("binary_function", path=WINDOWS, function="main")
+    assert "Guess the number (1-100), seed %u\n" in summary["strings"]
+
+
+def test_rename_is_saved_and_used_everywhere():
+    out = run("binary_rename", path=LINUX, function="sub_120e", name="check_guess", note="prints the hint")
+    assert out == {"address": "0x120e", "was": "sub_120e", "now": "check_guess", "named_so_far": 1}
+    assert "check_guess" in run("binary_function", path=LINUX, function="main")["calls"]
+    assert "; check_guess" in run("binary_disassemble", path=LINUX, function="main")
+    assert run("binary_function", path=LINUX, function="check_guess")["address"] == "0x120e"
+    from reforge import binary
+
+    binary._CACHE.clear()  # a new session reads the name back from disk
+    assert run("binary_functions", path=LINUX, pattern="check")["functions"][0]["name"] == "check_guess"
+    for bad in ("has space", "sub_1234", "main"):
+        text, is_error = call("binary_rename", {"path": LINUX, "function": "sub_11e9", "name": bad})
+        assert is_error, bad
+    assert run("binary_rename", path=LINUX, function="check_guess", name="")["now"] == "sub_120e"
+    assert "sub_120e" in run("binary_function", path=LINUX, function="main")["calls"]
+
+
+def test_brief_writes_a_draft_specification(tmp_path):
+    run("binary_rename", path=LINUX, function="sub_11e9", name="next_secret")
+    text = run("project_brief", target=LINUX, project=str(tmp_path))
+    assert (tmp_path / "brief.md").read_text(encoding="utf-8") in text
+    for expected in ("## Call map from main", "### main (0x1254", "### next_secret (0x11e9",
+                     "### sub_120e (0x120e", "'Too low!'", "## Still unknown",
+                     "unnamed functions: sub_120e", "## Specification (fill this in)"):
+        assert expected in text, expected
+    assert "3 of 17 functions" in text
+
+
+def test_brief_focus_selects_by_string_and_rejects_no_match(tmp_path):
+    text = run("project_brief", target=WINDOWS, project=str(tmp_path), focus="too low", max_functions=2)
+    assert "'Too low!'" in text and "### main (0x140001000" in text
+    out, is_error = call("project_brief", {"target": WINDOWS, "project": str(tmp_path), "focus": "zzzz"})
+    assert is_error and "binary_strings" in out
+
+
+def test_visual_check_scores_and_locates_differences(tmp_path):
+    Image = pytest.importorskip("PIL.Image")
+    a = Image.new("RGB", (200, 100), (0, 0, 128))
+    a.save(tmp_path / "a.png")
+    same = run("visual_check", original=str(tmp_path / "a.png"), rebuild=str(tmp_path / "a.png"))
+    assert same["match"] and same["verdict"] == "identical" and same["worst_regions"] == []
+    b = a.copy()
+    b.paste((255, 0, 0), (150, 50, 200, 100))  # bottom-right quarter of the right half
+    b.save(tmp_path / "b.png")
+    diff = run("visual_check", original=str(tmp_path / "a.png"), rebuild=str(tmp_path / "b.png"),
+               out=str(tmp_path / "sheet"), grid=2)
+    assert not diff["match"] and diff["pixels_different"] == 0.125
+    assert diff["changed_area"] == [150, 50, 200, 100]
+    worst = diff["worst_regions"][0]
+    assert (worst["row"], worst["column"], worst["different"]) == (2, 2, 0.5)
+    assert worst["average_colour"]["original"] == "#000080"
+    assert Image.open(diff["diff_image"]).size == (620, 100)
+    a.resize((100, 50)).save(tmp_path / "small.png")
+    sized = run("visual_check", original=str(tmp_path / "a.png"), rebuild=str(tmp_path / "small.png"))
+    assert not sized["match"] and "sizes differ" in sized["size_note"]
+    text, is_error = call("visual_check", {"original": str(tmp_path / "a.png"), "rebuild": "/no/file.png"})
+    assert is_error and "rebuild image" in text
+
+
+@pytest.mark.skipif(sys.platform != "linux" or os.uname().machine != "x86_64", reason="runs the Linux fixture")
+def test_trace_records_calls_arguments_and_results():
+    pytest.importorskip("frida")
+    out = run("trace_run", command=f"{LINUX} 3", functions=["sub_120e", "sub_11e9"],
+              imports=["strncmp", "fopen"], stdin="50\n10\nquit\n", duration=5, nargs=2)
+    assert out["calls"] == {"sub_120e": 2, "sub_11e9": 1, "strncmp": 3, "fopen": 0}
+    assert out["never_called"] == ["fopen"]
+    events = [(e["fn"], e["args"], e["ret"]) for e in out["events"]]
+    assert ("sub_11e9", ["0x3", "0x3"], "0x10") in events          # secret for seed 3 is 16
+    assert ("sub_120e", ["0x10", "0x32"], "0x1") in events         # guess 50 is too high
+    assert ("strncmp", ['"quit\\n"', '"quit"'], "0x0") in events
+    assert out["program_output"].endswith("Bye.\n")
+
+
+def test_trace_rejects_bad_requests_without_starting_anything():
+    pytest.importorskip("frida")
+    for args in ({"command": LINUX}, {"functions": ["main"]}, {"command": LINUX, "functions": ["nope"]}):
+        text, is_error = call("trace_run", args)
+        assert is_error and text
+
+
+@pytest.mark.skipif(not os.environ.get("GHIDRA_INSTALL_DIR"), reason="needs Ghidra")
+def test_ghidra_backend_uses_reforge_names():
+    run("binary_rename", path=LINUX, function="sub_120e", name="check_guess")
+    code = run("binary_decompile", path=LINUX, function="main", backend="ghidra")
+    assert "decompiled by ghidra" in code and "check_guess(" in code
+    assert "sub_11e9(" in code and "FUN_" not in code and "g_401c" in code
