@@ -1,0 +1,7 @@
+[
+  {
+    "name": "reforge",
+    "command": "python",
+    "args": ["-m", "reforge", "mcp"]
+  }
+]

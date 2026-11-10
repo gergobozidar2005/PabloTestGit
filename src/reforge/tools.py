@@ -1,0 +1,417 @@
+"""The tools an agent can call. Each is a plain function plus a JSON schema.
+
+Results are kept short on purpose: Jarvis usually runs a local model with a
+small context window, so every tool pages its output instead of dumping it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from typing import Any, Callable
+
+from . import assets, decompile
+from . import project as proj
+from .binary import TargetError, load
+from .disasm import (
+    build_index,
+    disassemble,
+    function_bounds,
+    function_summary,
+    resolve,
+    xrefs_to,
+)
+
+MAX_CHARS = int(os.environ.get("REFORGE_MAX_CHARS", "12000"))
+
+TOOLS: dict[str, dict[str, Any]] = {}
+
+
+def tool(description: str, params: dict[str, dict[str, Any]], required: list[str]) -> Callable:
+    def register(fn: Callable) -> Callable:
+        TOOLS[fn.__name__] = {
+            "fn": fn,
+            "description": " ".join(description.split()),
+            "schema": {"type": "object", "properties": params, "required": required},
+        }
+        return fn
+
+    return register
+
+
+PATH = {"type": "string", "description": "Path to the executable file (.exe, .dll, .so, ELF, Mach-O)."}
+PROJECT = {"type": "string", "description": "Folder where this project's notes are kept (created if missing)."}
+FUNC = {"type": "string", "description": "Function name (main, sub_401000) or a hex address (0x401000)."}
+OFFSET = {"type": "integer", "description": "Skip this many results (for paging).", "default": 0}
+
+
+def _page(items: list, offset: int, limit: int) -> tuple[list, str]:
+    offset, limit = max(0, int(offset)), max(1, min(int(limit), 500))
+    chunk = items[offset : offset + limit]
+    more = len(items) - offset - len(chunk)
+    note = f"showing {offset + 1}-{offset + len(chunk)} of {len(items)}" if chunk else f"0 of {len(items)}"
+    if more > 0:
+        note += f"; call again with offset={offset + len(chunk)} for the next {min(more, limit)}"
+    return chunk, note
+
+
+@tool(
+    """START HERE for a program folder or game install. Lists what is in the folder, detects the
+    engine or runtime (Unity, Unreal, Godot, GameMaker, Electron, Java, .NET ...) and says which
+    file holds the real logic and what to do next. Read-only.""",
+    {"folder": {"type": "string", "description": "Folder of the installed program, or any file in it."}},
+    ["folder"],
+)
+def target_scan(folder: str) -> dict:
+    return assets.scan(folder)
+
+
+@tool(
+    """First look at one executable: format, CPU, compiler, libraries, sections with entropy,
+    whether it is packed, and what it can do judging by its imports. Read-only, never runs the file.""",
+    {"path": PATH},
+    ["path"],
+)
+def binary_triage(path: str) -> dict:
+    return load(path).triage()
+
+
+@tool(
+    """Search the text strings inside an executable. Strings such as messages, file names, URLs
+    and format strings are the fastest way to find the code for a feature: find the string, then
+    pass its address to binary_xrefs.""",
+    {
+        "path": PATH,
+        "pattern": {"type": "string", "description": "Case-insensitive regex or word to filter by, e.g. 'score|level'."},
+        "min_length": {"type": "integer", "default": 5},
+        "referenced_only": {"type": "boolean", "default": False,
+                            "description": "Only strings that code actually uses (slower the first time, far less noise)."},
+        "offset": OFFSET,
+        "limit": {"type": "integer", "default": 60},
+    },
+    ["path"],
+)
+def binary_strings(path: str, pattern: str = "", min_length: int = 5, referenced_only: bool = False,
+                   offset: int = 0, limit: int = 60) -> dict:
+    t = load(path)
+    rx = _regex(pattern)
+    if referenced_only:
+        idx = build_index(t)
+        rows = []
+        for fn, items in proj.strings_by_function(t).items():
+            for addr, text in items:
+                if rx is None or rx.search(text):
+                    rows.append({"address": hex(addr), "text": text[:160], "used_in": idx.names.get(fn, hex(fn))})
+        rows.sort(key=lambda r: int(r["address"], 16))
+    else:
+        rows = [
+            {"address": hex(va) if va is not None else None, "file_offset": hex(off), "text": text[:160]}
+            for off, va, _enc, text in t.strings(min_length)
+            if rx is None or rx.search(text)
+        ]
+    chunk, note = _page(rows, offset, limit)
+    return {"paging": note, "strings": chunk}
+
+
+def _regex(pattern: str) -> re.Pattern[str] | None:
+    if not pattern:
+        return None
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error:
+        return re.compile(re.escape(pattern), re.IGNORECASE)
+
+
+@tool(
+    """List the functions an executable imports from system libraries (and what it exports).
+    Shows what the program asks the operating system to do: files, network, graphics, input.""",
+    {"path": PATH, "pattern": {"type": "string", "description": "Regex or word to filter names."}},
+    ["path"],
+)
+def binary_imports(path: str, pattern: str = "") -> dict:
+    t = load(path)
+    rx = _regex(pattern)
+    imports = {
+        lib: [n for n in names if rx is None or rx.search(n)] for lib, names in t.imports().items()
+    }
+    exports = [f"{name} ({addr:#x})" for addr, name in t.exports() if rx is None or rx.search(name)]
+    return {
+        "libraries": t.libraries(),
+        "imports": {k: v for k, v in imports.items() if v},
+        "exports": exports[:300],
+        "exports_total": len(exports),
+    }
+
+
+@tool(
+    """List the functions found in an executable, with size and how many places call each one.
+    Functions without a recovered name are called sub_<address>. Sort by 'strings' to find the
+    program's own logic, by 'callers' to find its helpers.""",
+    {
+        "path": PATH,
+        "pattern": {"type": "string", "description": "Regex or word to filter function names."},
+        "sort": {"type": "string", "enum": ["address", "size", "callers", "strings"], "default": "address"},
+        "offset": OFFSET,
+        "limit": {"type": "integer", "default": 60},
+    },
+    ["path"],
+)
+def binary_functions(path: str, pattern: str = "", sort: str = "address", offset: int = 0,
+                     limit: int = 60) -> dict:
+    t = load(path)
+    idx = build_index(t)
+    rx = _regex(pattern)
+    smap = proj.strings_by_function(t) if sort == "strings" else {}
+    rows = []
+    for a in idx.starts:
+        name = idx.names[a]
+        if name.endswith("@stub") or (rx is not None and not rx.search(name)):
+            continue
+        start, end = function_bounds(t, a)
+        row = {"name": name, "address": hex(a), "size": end - start,
+               "callers": len(idx.calls_to.get(a, []))}
+        if smap:
+            row["strings"] = len(smap.get(a, []))
+        rows.append(row)
+    if sort in ("size", "callers", "strings"):
+        rows.sort(key=lambda r: -r[sort])
+    chunk, note = _page(rows, offset, limit)
+    out = {"paging": note, "functions": chunk}
+    if idx.truncated:
+        out["warning"] = "code is larger than the scan limit, so this list is partial"
+    return out
+
+
+@tool(
+    """Summarise ONE function without reading its code: which functions it calls, which strings
+    it uses and who calls it. Cheap; use it to decide whether a function is worth decompiling.""",
+    {"path": PATH, "function": FUNC},
+    ["path", "function"],
+)
+def binary_function(path: str, function: str) -> dict:
+    t = load(path)
+    return function_summary(t, resolve(t, function))
+
+
+@tool(
+    """Show the assembly of a function, with every call and every string it touches named in a
+    comment. Works on any supported program without extra software. Prefer binary_decompile
+    when a decompiler is installed, and this when you need exact instructions.""",
+    {
+        "path": PATH,
+        "function": FUNC,
+        "offset": {"type": "integer", "default": 0, "description": "Skip this many instructions."},
+        "limit": {"type": "integer", "default": 150, "description": "Instructions to show."},
+    },
+    ["path", "function"],
+)
+def binary_disassemble(path: str, function: str, offset: int = 0, limit: int = 150) -> str:
+    t = load(path)
+    idx = build_index(t)
+    start, end = function_bounds(t, resolve(t, function))
+    lines, _ = disassemble(t, start, end, max_insns=20000)
+    chunk, note = _page(lines, offset, limit)
+    head = f"; {idx.names.get(start, hex(start))} {start:#x}-{end:#x} ({t.arch}); {note}"
+    body = [f"{ln.address:x}:  {ln.text:<44}" + (f" ; {ln.note}" if ln.note else "") for ln in chunk]
+    return "\n".join([head, *body])
+
+
+@tool(
+    """Turn a function back into C-like code. Needs a decompiler: Ghidra (set GHIDRA_INSTALL_DIR)
+    or angr (pip install angr). The result is a reconstruction for understanding behaviour,
+    not the original source; names of local variables are invented.""",
+    {
+        "path": PATH,
+        "function": FUNC,
+        "backend": {"type": "string", "enum": ["auto", "ghidra", "angr"], "default": "auto"},
+    },
+    ["path", "function"],
+)
+def binary_decompile(path: str, function: str, backend: str = "auto") -> str:
+    t = load(path)
+    out = decompile.decompile(t, resolve(t, function), backend)
+    return f"// decompiled by {out['backend']}, function at {out['function']}\n{out['code']}"
+
+
+@tool(
+    """Find every place that uses something: a function, an imported function, a string or a
+    global variable. Pass a function name, an import name (e.g. CreateFileW), a hex address, or
+    part of a string's text. Answers 'where is this used?' and 'who calls this?'.""",
+    {
+        "path": PATH,
+        "target": {"type": "string", "description": "Function name, import name, hex address, or text of a string."},
+        "limit": {"type": "integer", "default": 80},
+        "offset": OFFSET,
+    },
+    ["path", "target"],
+)
+def binary_xrefs(path: str, target: str, offset: int = 0, limit: int = 80) -> dict:
+    t = load(path)
+    idx = build_index(t)
+    text = str(target).strip()
+    found: list[tuple[int, str]] = []
+    for addr, name in idx.names.items():
+        if name == text or name == f"{text}@stub" or name.endswith(f"!{text}@stub"):
+            found.append((addr, name))
+    for addr, name in t.import_slots().items():
+        if name == text or name.endswith(f"!{text}"):
+            found.append((addr, f"import {name}"))
+    if not found and re.fullmatch(r"(0x)?[0-9a-fA-F]{3,16}", text):
+        addr = int(text, 16)
+        label = idx.names.get(addr) or (repr(t.cstring(addr)) if t.cstring(addr) else "address")
+        found.append((addr, label))
+    if not found:
+        for _off, va, _enc, s in t.strings(4):
+            if va is not None and text.lower() in s.lower():
+                found.append((va, f"string {s[:80]!r}"))
+            if len(found) >= 10:
+                break
+    if not found:
+        raise TargetError(f"nothing named {text!r}: not a function, import, address or string in this file")
+    rows = []
+    seen = set()
+    for addr, label in found:
+        for ref in xrefs_to(t, addr):
+            if ref["from"] not in seen:  # an import is reached through its stub and its slot
+                seen.add(ref["from"])
+                rows.append({"target": f"{label} ({addr:#x})", **ref})
+    chunk, note = _page(rows, offset, limit)
+    return {"matched": [f"{label} ({addr:#x})" for addr, label in found], "paging": note, "references": chunk}
+
+
+@tool(
+    """Hex dump of raw bytes at an address, for reading data tables, constants and structures
+    that code refers to.""",
+    {
+        "path": PATH,
+        "address": {"type": "string", "description": "Hex address inside the program image."},
+        "length": {"type": "integer", "default": 128},
+    },
+    ["path", "address"],
+)
+def binary_bytes(path: str, address: str, length: int = 128) -> str:
+    t = load(path)
+    addr = int(str(address), 16)
+    raw = t.read(addr, max(1, min(int(length), 1024)))
+    if not raw:
+        raise TargetError(f"{addr:#x} is not inside a section stored in the file")
+    rows = []
+    for i in range(0, len(raw), 16):
+        part = raw[i : i + 16]
+        text = "".join(chr(b) if 32 <= b < 127 else "." for b in part)
+        rows.append(f"{addr + i:x}:  {part.hex(' '):<47}  {text}")
+    return "\n".join(rows)
+
+
+@tool(
+    """Look inside a data file or executable for embedded files (images, audio, archives,
+    databases, fonts) by their signatures, and report overall entropy (compressed/encrypted
+    or not). Give extract_to to write out the ones whose size is known (PNG, WAV, OGG).""",
+    {
+        "path": {"type": "string", "description": "Any file: a game data file, an archive, an executable."},
+        "extract_to": {"type": "string", "description": "Folder to write extracted files into (optional)."},
+        "kinds": {"type": "array", "items": {"type": "string"},
+                  "description": "Only these kinds, e.g. ['png','ogg','zip']. Some weak signatures are only searched when named."},
+        "limit": {"type": "integer", "default": 100},
+    },
+    ["path"],
+)
+def file_carve(path: str, extract_to: str = "", kinds: list[str] | None = None, limit: int = 100) -> dict:
+    return assets.carve(path, extract_to or None, kinds, limit)
+
+
+@tool(
+    """Study a program and write a dossier into a project folder: engine, compiler, capabilities,
+    where the program starts, and which functions hold its own logic with the strings they use.
+    Returns a short summary and the functions to look at first. Run this once per target, then
+    explore with the binary_* tools.""",
+    {"target": {"type": "string", "description": "Executable file, or the program's folder."}, "project": PROJECT},
+    ["target", "project"],
+)
+def project_study(target: str, project: str) -> dict:
+    return proj.study(target, project)
+
+
+@tool(
+    """Save one thing you have established about the original program, with the proof for it
+    (addresses, strings, function names). Notes are kept in the project folder so the
+    specification and the rebuilt code can be traced back to evidence.""",
+    {
+        "project": PROJECT,
+        "claim": {"type": "string", "description": "What is true, in one or two sentences."},
+        "evidence": {"type": "string", "description": "Where you saw it: function names, addresses, strings."},
+        "confidence": {"type": "string", "enum": ["low", "medium", "high"], "default": "medium"},
+        "topic": {"type": "string", "description": "Optional label such as 'scoring' or 'save file format'."},
+    },
+    ["project", "claim", "evidence"],
+)
+def evidence_add(project: str, claim: str, evidence: str, confidence: str = "medium",
+                 topic: str = "") -> dict:
+    return proj.evidence_add(project, claim, evidence, confidence, topic)
+
+
+@tool(
+    """List the findings saved with evidence_add, optionally filtered by a word.""",
+    {"project": PROJECT, "query": {"type": "string", "description": "Only notes containing this text."}},
+    ["project"],
+)
+def evidence_list(project: str, query: str = "") -> dict:
+    notes = proj.evidence_list(project, query)
+    return {"count": len(notes), "notes": notes}
+
+
+@tool(
+    """Compare a rebuilt program with the original by RUNNING both on the same inputs and
+    diffing standard output and exit code. Works for programs driven by arguments and standard
+    input. This executes both commands on this machine, so only use it on software you trust.""",
+    {
+        "original": {"type": "string", "description": "Command that runs the original, e.g. './game.exe'."},
+        "rebuild": {"type": "string", "description": "Command that runs your version, e.g. 'python rebuild.py'."},
+        "cases": {
+            "type": "array",
+            "description": "Inputs to try.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "args": {"type": "array", "items": {"type": "string"}},
+                    "stdin": {"type": "string"},
+                },
+            },
+        },
+        "timeout": {"type": "number", "default": 10, "description": "Seconds allowed per run."},
+        "project": PROJECT,
+    },
+    ["original", "rebuild", "cases"],
+)
+def project_check(original: str, rebuild: str, cases: list[dict], timeout: float = 10,
+                  project: str = "") -> dict:
+    return proj.check(original, rebuild, cases, float(timeout), project)
+
+
+def call(name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
+    """Run a tool; returns (text, is_error). Never raises."""
+    spec = TOOLS.get(name)
+    if spec is None:
+        return f"unknown tool {name!r}. Available: {', '.join(TOOLS)}", True
+    args = {k: v for k, v in (arguments or {}).items() if v is not None}
+    missing = [k for k in spec["schema"]["required"] if k not in args]
+    if missing:
+        return f"{name} needs: {', '.join(missing)}", True
+    unknown = [k for k in args if k not in spec["schema"]["properties"]]
+    for k in unknown:
+        args.pop(k)
+    try:
+        result = spec["fn"](**args)
+    except TargetError as exc:
+        return str(exc), True
+    except Exception as exc:  # keep the server alive whatever a target contains
+        return f"{name} failed: {type(exc).__name__}: {exc}", True
+    text = result if isinstance(result, str) else json.dumps(result, indent=1, default=str)
+    if len(text) > MAX_CHARS:
+        text = text[:MAX_CHARS] + (
+            f"\n... [cut at {MAX_CHARS} characters of {len(text)}: narrow the request with "
+            "pattern, limit or offset]"
+        )
+    return text, False

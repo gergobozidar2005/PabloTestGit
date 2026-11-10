@@ -1,0 +1,19 @@
+[
+  {
+    "name": "reforge",
+    "command": "python",
+    "args": ["-m", "reforge", "mcp"]
+  },
+  {
+    "name": "rea",
+    "command": "node",
+    "args": ["/absolute/path/to/rea/scripts/rea.mjs", "mcp"],
+    "include_tools": ["PUT_THE_REA_TOOL_NAMES_YOU_WANT_HERE"]
+  },
+  {
+    "name": "craft-anything",
+    "command": "craft-anything-cli",
+    "args": ["mcp"],
+    "include_tools": ["PUT_THE_CRAFT_TOOL_NAMES_YOU_WANT_HERE"]
+  }
+]
