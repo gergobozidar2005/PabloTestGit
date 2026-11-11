@@ -16,8 +16,9 @@ check loop), in a form built for [OpenJarvis](https://github.com/open-jarvis/ope
 - **Any agent.** It is a standard MCP server, so it also works in Claude Code,
   Cursor and Codex.
 
-Reads Windows (`.exe`/`.dll`), Linux (ELF) and macOS (Mach-O) programs for
-x86, x86-64 and ARM64. The `binary_*` tools only read the file. Three tools
+Reads native Windows (`.exe`/`.dll`), Linux (ELF) and macOS (Mach-O) programs
+for x86, x86-64 and ARM64, .NET assemblies (C# programs such as XNA/FNA, Unity
+Mono, WPF and WinForms applications), and Electron app archives. The `binary_*` tools only read the file. Three tools
 run programs, and only the commands you give them: `project_check`,
 `screen_capture` and `trace_run`.
 
@@ -51,6 +52,7 @@ pip install -e ".[decompile]"    # + angr decompiler (large download)
 pip install -e ".[visual]"       # + screenshots (Pillow)
 pip install -e ".[trace]"        # + live tracing (Frida)
 pip install -e ".[debug]"        # + DWARF debug information (pyelftools)
+dotnet tool install -g ilspycmd  # + C# decompiling for .NET programs (needs the .NET SDK)
 pip install -e ".[all]"          # everything
 reforge doctor                   # shows what is ready
 ```
@@ -110,23 +112,35 @@ call: `claude mcp add reforge -- python -m reforge mcp`.
 
 ## Studying a whole program
 
-For "go through everything, document it, then rewrite it", the work tools keep
-a queue in the project folder:
+Point `work_plan` at an install folder. It works through everything in it:
 
 | Step | Tool | What happens |
 |---|---|---|
-| 1 | `work_plan` | Inventory every file in the folder, detect the engine, sort the executable's functions into the program's own code, libraries and runtime, and queue the program's functions callees-first. Writes `inventory.md`. |
-| 2 | `work_next` | Hands out the next few undocumented functions with code, strings, and the names and descriptions of what they call. |
-| 3 | `work_submit` | The agent returns a name, description, prototype and confidence for each. |
-| 4 | `work_status` | Share done, what is left, what is low-confidence. Steps 2-3 repeat until nothing is left; the loop can stop and resume in any session. |
-| 5 | `work_report` | Writes `documentation.md`: call tree, every function with prototype, description, callers and callees, and open points. The rewrite is built from this. |
+| 1 | `work_plan` | Lists **every file** (where it is, size, what it is from its content, what archives hold) in `inventory.md` and `inventory.json`. Finds the code modules: native programs and libraries, .NET assemblies, Electron archives. Leaves out framework and well-known library files. Builds a queue of units for each module. |
+| 2 | `work_next` | Hands out the next few undocumented units with their code. |
+| 3 | `work_submit` | The agent returns a description for each (plus a name and prototype for native functions). |
+| 4 | `work_status` | Progress per module and overall. Steps 2-3 repeat until nothing is left; the loop can stop and resume in any session. |
+| 5 | `work_report` | Writes `documentation.md`: per module, what every function, class file and script does, with call trees and open points. The rewrite is built from this. |
+
+What a unit is depends on the module:
+
+| Module | Unit | Quality of what comes back |
+|---|---|---|
+| .NET assembly | a slice (up to 250 lines) of one decompiled C# file | Close to the original source: names, classes and structure survive. Needs ILSpy. |
+| Electron archive | a slice of one of the app's own script files | The shipped JavaScript itself, usually minified. |
+| Native program or library | one function, callees first | A reconstruction: no original names unless debug info exists. |
 
 The rewrite and its tests are then the agent's own work, checked with
 `project_check` or `visual_check`.
 
-A real game has thousands of its own functions, so a full pass is thousands of
-model calls. `binary_overview` shows the size of the job first; a `focus` brief
-(`project_brief`) covers one feature at a time for far less.
+**How complete can it be?** For a .NET program the source is recovered almost
+whole, so a full pass is realistic: it is mostly reading. A large game is still
+hundreds of thousands of lines, which is thousands of model calls. For native
+code the pass is far more expensive and the result is an interpretation;
+`binary_overview` shows the size of the job first, and a `focus` brief
+(`project_brief`) covers one feature at a time. What no pass recovers: comments,
+the original names in native code, art and sound (those are the game's own
+files, not yours to copy), and anything a packer or protection hides.
 
 ## The loop
 
@@ -155,6 +169,9 @@ model calls. `binary_overview` shows the size of the job first; a `focus` brief
 | `binary_decompile` | Get C-like pseudocode (needs Ghidra or angr). |
 | `binary_xrefs` | Find every use of a function, import, address or string. |
 | `binary_bytes` | Hex dump data at an address. |
+| `folder_inventory` | List every file in an install folder with what it is, and the code modules among them. |
+| `dotnet_types` / `dotnet_read` | List the types of a .NET assembly and read their decompiled C#. |
+| `asar_list` / `asar_read` | List and read the scripts inside an Electron `app.asar`. |
 | `binary_overview` | See how much of the code is the program's own, and which libraries and runtime make up the rest. |
 | `binary_classes` | List C++ classes with their base classes and virtual-method tables. |
 | `binary_rename` | Give a function a name and a note. Saved per program and used by every tool afterwards, including inside decompiled code. |
@@ -183,6 +200,21 @@ Every tool is also a command: `reforge binary_xrefs path=game.exe target="Game O
 
 Without either, `binary_disassemble` and `binary_function` still work, and
 `project_brief` shows assembly instead of pseudocode.
+
+## .NET programs
+
+Many games and desktop applications are C#, not native code. `target_scan`,
+`folder_inventory` and `binary_triage` say when a file is a .NET assembly; the
+native tools then see only its small start-up stub.
+
+- `dotnet_types` lists classes, structs, enums and interfaces (no extra install).
+- `dotnet_read` returns decompiled C#. It needs ILSpy's command-line tool:
+  install the [.NET SDK](https://dotnet.microsoft.com/download), then run
+  `dotnet tool install -g ilspycmd`. The first read decompiles the whole
+  assembly once into `~/.reforge/dotnet/`; a large game takes a few minutes.
+
+Programs that were obfuscated, or compiled ahead of time to native code (Unity
+IL2CPP, .NET Native AOT), do not decompile this way.
 
 ## Live tracing
 

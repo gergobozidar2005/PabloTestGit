@@ -11,7 +11,7 @@ python -m reforge mcp --profile jarvis --home workspace/re/.reforge
 
 | Kérdés | Válasz |
 |---|---|
-| 1. Formátumok, architektúrák | PE, ELF, Mach-O; x86, x86-64, ARM64. Más processzoron csak alapadatok és sztringek. |
+| 1. Formátumok, architektúrák | Natív: PE, ELF, Mach-O; x86, x86-64, ARM64. Emellett .NET szerelvények és Electron `app.asar`. Más processzoron csak alapadatok és sztringek. |
 | 2. Ghidra-alapú vagy önálló | Önálló motor (függvénykeresés, disassembly, xref). A dekompiláláshoz Ghidra vagy angr kell; mindkettő választható. |
 | 3. MCP | Igen, stdio. Hálózati portot nem nyit. |
 | 4. Sebesség | Első átvizsgálás: 6 MB kb. 12 mp, 32 MB kb. 80 mp, utána gyorsítótárból azonnali. Dekompilálás függvényenként néhány mp. A Ghidra első teljes elemzése nagy programnál akár egy óra, háttérben fut. |
@@ -46,7 +46,11 @@ python -m reforge mcp --profile jarvis --home workspace/re/.reforge
   projektjébe nem ír.
 - **`set_prototype`** a prototípust eltárolja és megmutatja, de a dekompiler típusait nem állítja át.
 - Plusz olvasó eszközök: `list_classes` (C++ osztályok), `list_changes` (napló), `target_scan`,
-  `file_carve`, `visual_check`.
+  `folder_inventory` (minden fájl a mappában), `dotnet_types` / `dotnet_read` (.NET programok
+  C#-ra visszafejtve), `asar_list` / `asar_read` (Electron), `file_carve`, `visual_check`.
+- A specifikáció natív binárisra készült. Sok program (például a Terraria és a Razer szoftverek
+  nagy része) .NET vagy Electron: ezeknél a `decompile` és társai csak az indító csonkot látják,
+  a logikát a `dotnet_*` és `asar_*` eszközök adják. A `program_info` ezt a `managed` mezőben jelzi.
 - Plusz munkafolyamat-eszközök a teljes program végigdolgozásához: `work_plan`, `work_next`,
   `work_submit`, `work_status`, `work_report`.
 

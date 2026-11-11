@@ -74,6 +74,9 @@ def main(argv: list[str] | None = None) -> int:
                                     ("live tracing (trace_run)", "frida", "pip install frida")):
             found = importlib.util.find_spec(module) is not None
             print(f"{label}: {'ready' if found else 'not installed (optional; ' + hint + ')'}")
+        from . import dotnet
+
+        print(f".NET decompiler (ILSpy): {dotnet.find_ilspy() or 'not installed (optional; dotnet tool install -g ilspycmd)'}")
         print(f"saved names and caches: {store.home()}")
         return 0
     if cmd == "jarvis-config":

@@ -22,8 +22,8 @@ ENGINES: list[tuple[str, list[str], str]] = [
     (
         "Unity (Mono)",
         ["*_Data/Managed/Assembly-CSharp.dll"],
-        "Game logic is .NET bytecode in *_Data/Managed/Assembly-CSharp.dll: a .NET decompiler "
-        "(ILSpy, dnSpy, REA's dotnet tools) returns near-original C#. Disassembly is not needed.",
+        "Game logic is .NET bytecode in *_Data/Managed/Assembly-CSharp.dll: dotnet_types and "
+        "dotnet_read return near-original C#. Disassembly is not needed.",
     ),
     (
         "Unreal Engine",
@@ -60,8 +60,8 @@ ENGINES: list[tuple[str, list[str], str]] = [
     (
         "Electron",
         ["*resources/app.asar"],
-        "The app is JavaScript inside resources/app.asar; REA's electron tools unpack and "
-        "read it. The executable is stock Chromium.",
+        "The app is JavaScript inside resources/app.asar: asar_list and asar_read show it, "
+        "and work_plan queues its own scripts. The executable is stock Chromium.",
     ),
     (
         "NW.js",
@@ -82,7 +82,8 @@ ENGINES: list[tuple[str, list[str], str]] = [
     (
         "XNA / MonoGame / FNA",
         ["*.xnb"],
-        "Logic is .NET bytecode in the main .exe: use a .NET decompiler. Assets are .xnb files.",
+        "Logic is .NET bytecode in the main .exe: dotnet_types and dotnet_read return "
+        "near-original C#. Assets are .xnb files.",
     ),
     (
         "Flutter",

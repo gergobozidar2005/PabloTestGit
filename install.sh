@@ -8,6 +8,9 @@ PY="${PYTHON:-python3}"
 [ -d .venv ] || "$PY" -m venv .venv
 .venv/bin/python -m pip install --quiet --upgrade pip
 .venv/bin/python -m pip install --quiet -e ".[all]"
+if command -v dotnet >/dev/null 2>&1 && ! command -v ilspycmd >/dev/null 2>&1 && [ ! -x "$HOME/.dotnet/tools/ilspycmd" ]; then
+  dotnet tool install -g ilspycmd >/dev/null 2>&1 || echo "note: could not install ilspycmd (C# decompiling); run: dotnet tool install -g ilspycmd"
+fi
 echo
 .venv/bin/python -m reforge doctor
 echo

@@ -27,7 +27,8 @@ from .binary import TargetError
 
 SUPPORTED = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 RUNS_PROGRAMS = ("trace_run", "project_check", "screen_capture")
-JARVIS_EXTRAS = ("target_scan", "file_carve", "visual_check", *RUNS_PROGRAMS)
+JARVIS_EXTRAS = ("target_scan", "folder_inventory", "dotnet_types", "dotnet_read", "asar_list",
+                 "asar_read", "file_carve", "visual_check", *RUNS_PROGRAMS)
 
 _busy = threading.Lock()
 
@@ -48,6 +49,8 @@ class Server:
             for name in JARVIS_EXTRAS:
                 if allow_run or name not in RUNS_PROGRAMS:
                     self.registry[name] = native.TOOLS[name]
+            self.registry = {k: v for k, v in self.registry.items() if k in contract.TOOLS
+                             or k in JARVIS_EXTRAS or k.startswith("work_")}
         else:
             self.registry.update(native.TOOLS)
 

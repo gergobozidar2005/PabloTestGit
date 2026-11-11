@@ -9,6 +9,10 @@ $venv = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 & $venv -m pip install --quiet --upgrade pip
 & $venv -m pip install --quiet -e ".[all]"
 if ($LASTEXITCODE -ne 0) { throw "Installation failed. See the messages above." }
+if ((Get-Command dotnet -ErrorAction SilentlyContinue) -and -not (Test-Path "$env:USERPROFILE\.dotnet\tools\ilspycmd.exe")) {
+    dotnet tool install -g ilspycmd | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Host "note: could not install ilspycmd (C# decompiling); run: dotnet tool install -g ilspycmd" }
+}
 Write-Host ""
 & $venv -m reforge doctor
 Write-Host ""

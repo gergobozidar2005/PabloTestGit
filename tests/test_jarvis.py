@@ -202,33 +202,160 @@ def test_work_loop_documents_a_program_end_to_end(jarvis, tmp_path):
     p = str(tmp_path / "proj")
     plan = jarvis("work_plan", target=LINUX, project=p)
     assert plan["queued"] == 3 and plan["code"]["program"]["functions"] == 3
+    assert plan["modules"] == [{"id": "m1", "file": "guess_linux_x64", "type": "native", "units": 3}]
     inventory = open(plan["inventory"], encoding="utf-8").read()
-    assert "## Files by kind" in inventory and "| program | 3 |" in inventory
+    assert "## Every file" in inventory and "| `guess.c` |" in inventory and "program: 3 functions" in inventory
     assert jarvis("work_status", project=p)["percent"] == 0.0
     seen = []
     for _ in range(10):
         batch = jarvis("work_next", project=p, count=2)
-        if not batch["functions"]:
+        if not batch["units"]:
             break
-        for fn in batch["functions"]:
+        for fn in batch["units"]:
             seen.append(fn["name"])
-            assert fn["code"]
+            assert fn["code"] and fn["unit"] == "m1|" + fn["address"]
             if fn["name"] == "main":                      # callees were documented first
                 assert any(c.startswith("check_guess: compares") for c in fn["calls"]), fn["calls"]
             names = {"sub_120e": "check_guess", "sub_11e9": "next_secret"}
-            jarvis("work_submit", project=p, function=fn["address"], name=names.get(fn["name"], ""),
+            jarvis("work_submit", project=p, function=fn["unit"], name=names.get(fn["name"], ""),
                    summary="compares the guess with the secret and prints a hint" if fn["name"] == "sub_120e"
                    else f"documented {fn['name']} in the test", confidence="low" if fn["name"] == "main" else "high")
     assert seen[-1] == "main" and set(seen) == {"sub_11e9", "sub_120e", "main"}
     status = jarvis("work_status", project=p)
-    assert status["complete"] and status["percent"] == 100.0 and status["low_confidence"] == ["main (0x1254)"]
+    assert status["complete"] and status["percent"] == 100.0 and status["low_confidence"] == ["main (m1|0x1254)"]
     report = jarvis("work_report", project=p)
     doc = open(report["file"], encoding="utf-8").read()
-    assert report["complete"] and "### check_guess (0x120e)" in doc and "## Call tree from main" in doc
+    assert report["complete"] and "### check_guess (0x120e)" in doc and "### Call tree from main" in doc
     assert "check_guess  -- compares the guess" in doc and "low confidence, review" in doc
     assert jarvis("work_submit", project=p, function="main", summary="x")["error"]["code"] == "BAD_ARGUMENT"
+    # a plain function name still works when there is a single native module
+    assert jarvis("work_submit", project=p, function="main", summary="the game loop, again")["documented"] == "m1|0x1254"
     # planning again keeps what is already documented
     assert jarvis("work_plan", target=LINUX, project=p)["already_documented"] == 3
+
+
+def _asar(path, files):
+    import struct
+
+    header = {"files": {}}
+    blob = b""
+    for name, data in files.items():
+        node = header
+        parts = name.split("/")
+        for part in parts[:-1]:
+            node = node["files"].setdefault(part, {"files": {}})
+        node["files"][parts[-1]] = {"size": len(data), "offset": str(len(blob))}
+        blob += data
+    js = json.dumps(header).encode()
+    pad = (4 - len(js) % 4) % 4
+    path.write_bytes(struct.pack("<4I", 4, len(js) + pad + 8, len(js) + pad + 4, len(js)) + js + b"\0" * pad + blob)
+
+
+@pytest.fixture
+def install(tmp_path):
+    """A small install folder that mixes native code, .NET, an Electron archive and data files."""
+    import shutil
+    import zipfile
+
+    root = tmp_path / "MiniGame"
+    (root / "resources").mkdir(parents=True)
+    (root / "Content").mkdir()
+    (root / "bin").mkdir()
+    shutil.copy(os.path.join(FIX, "MiniGame.dll"), root / "MiniGame.dll")
+    shutil.copy(os.path.join(FIX, "MiniGame.dll"), root / "System.Text.Fake.dll")
+    shutil.copy(WINDOWS, root / "bin" / "helper.exe")
+    shutil.copy(os.path.join(FIX, "classes_msvc_x64.exe"), root / "bin" / "engine.dll")
+    _asar(root / "resources" / "app.asar", {
+        "package.json": b'{"name":"mini","main":"main.js"}',
+        "main.js": b'const score = require("./lib/score");\nconsole.log(score.total(3, 4));\n',
+        "lib/score.js": b"exports.total = (level, kills) => level * 100 + kills * 7;\n",
+        "node_modules/dep/index.js": b"module.exports = 1;\n"})
+    (root / "Content" / "levels.json").write_text('{"levels":[1,2,3]}')
+    (root / "Content" / "save.dat").write_bytes(os.urandom(4096))
+    with zipfile.ZipFile(root / "Content" / "pack.zip", "w") as z:
+        z.writestr("maps/a.txt", "x")
+        z.writestr("maps/b.txt", "y")
+    return root
+
+
+def test_inventory_lists_every_file_with_what_it_is(jarvis, install):
+    out = jarvis("folder_inventory", folder=str(install))
+    files = {f["path"]: f["what"] for f in out["files"]}
+    assert out["files_total"] == len(files) == 8
+    assert files["MiniGame.dll"] == ".NET library"
+    assert files["System.Text.Fake.dll"] == ".NET library, framework or well-known library"
+    assert files["bin/helper.exe"] == "native Windows program (x86-64)"
+    assert files["bin/engine.dll"] == "native Windows library (x86-64)"
+    assert files["resources/app.asar"] == "Electron app archive: 4 files, 3 of them the app's own scripts"
+    assert files["Content/pack.zip"] == "ZIP archive: 2 entries (maps)"
+    assert files["Content/save.dat"].startswith("compressed or encrypted (entropy ")
+    assert files["Content/levels.json"] == "text (json)"
+    modules = {m["path"]: (m["type"], m["own"]) for m in out["code_modules"]}
+    assert modules["System.Text.Fake.dll"] == ("dotnet", False) and modules["resources/app.asar"] == ("js", True)
+    assert [f["path"] for f in jarvis("folder_inventory", folder=str(install), pattern="asar$")["files"]] == ["resources/app.asar"]
+
+
+def test_dotnet_and_asar_tools(jarvis, install):
+    from reforge import dotnet
+
+    dll = str(install / "MiniGame.dll")
+    names = [t["name"] for t in jarvis("dotnet_types", path=dll)["types"]]
+    assert names == ["MiniGame.Entity", "MiniGame.Player", "MiniGame.Slime", "MiniGame.World", "MiniGame.Program"]
+    player = jarvis("dotnet_types", path=dll, pattern="Player")["types"][0]
+    assert player == {"name": "MiniGame.Player", "kind": "class", "base": "MiniGame.Entity", "methods": 4, "fields": 1}
+    assert jarvis("dotnet_types", path=WINDOWS)["error"]["code"] == "BAD_ARGUMENT"
+    assert jarvis("load_program", path=dll)["managed"].startswith(".NET assembly")
+    asar = str(install / "resources" / "app.asar")
+    assert [f["path"] for f in jarvis("asar_list", path=asar)["files"]] == ["lib/score.js", "main.js", "package.json"]
+    assert len(jarvis("asar_list", path=asar, everything=True)["files"]) == 4
+    assert jarvis("asar_read", path=asar, file="lib/score.js")["code"] == "exports.total = (level, kills) => level * 100 + kills * 7;"
+    assert jarvis("asar_read", path=asar, file="nope.js")["error"]["code"] == "BAD_ARGUMENT"
+    assert jarvis("asar_list", path=dll)["error"]["code"] == "BAD_ARGUMENT"
+    if dotnet.find_ilspy() is None:
+        assert "ilspycmd" in jarvis("dotnet_read", path=dll, type="MiniGame.World")["error"]["message"]
+        return
+    src = jarvis("dotnet_read", path=dll, type="MiniGame.World")
+    assert src["file"] == "MiniGame/World.cs" and not src["truncated"]
+    assert "seed * 1103515245 + 12345 >> 16" in src["code"]          # the constants survive decompiling
+    part = jarvis("dotnet_read", path=dll, type="Player", max_lines=5)
+    assert part["truncated"] and len(part["code"].split("\n")) == 5
+    assert jarvis("dotnet_read", path=dll, type="Nope")["error"]["code"] == "BAD_ARGUMENT"
+
+
+def test_work_loop_covers_every_module_of_an_install_folder(jarvis, install, tmp_path):
+    from reforge import dotnet
+
+    if dotnet.find_ilspy() is None:
+        pytest.skip("needs ilspycmd")
+    p = str(tmp_path / "proj")
+    plan = jarvis("work_plan", target=str(install), project=p)
+    mods = {m["file"]: m for m in plan["modules"]}
+    assert set(mods) == {"MiniGame.dll", "bin/helper.exe", "bin/engine.dll", "resources/app.asar"}  # not the framework dll
+    assert mods["MiniGame.dll"]["units"] == 5 and mods["resources/app.asar"]["units"] == 3
+    assert mods["bin/helper.exe"]["units"] >= 3 and mods["bin/engine.dll"]["units"] >= 3   # a dll has no main
+    assert plan["files"] == 8 and plan["problems"] == []
+    inv = open(plan["inventory"], encoding="utf-8").read()
+    assert "| `save.dat` | 4,096 | compressed or encrypted" in inv and "## Study plan" in inv
+    assert json.load(open(os.path.join(p, "inventory.json")))["file_count"] == 8
+    kinds = set()
+    for _ in range(60):
+        batch = jarvis("work_next", project=p, count=4)
+        if not batch["units"]:
+            break
+        assert len({u["unit"].split("|")[0] for u in batch["units"]}) == 1      # one module per call
+        for u in batch["units"]:
+            kinds.add(u["type"])
+            assert u["code"].strip()
+            jarvis("work_submit", project=p, function=u["unit"], summary=f"test description of {u['unit']}")
+    assert kinds == {"native function", "C# source", "script"}
+    status = jarvis("work_status", project=p)
+    assert status["complete"] and status["remaining"] == 0 and len(status["modules"]) == 4
+    doc = open(jarvis("work_report", project=p)["file"], encoding="utf-8").read()
+    for expected in ("## MiniGame.dll (dotnet)", "### MiniGame/Player.cs", "## resources/app.asar (js)",
+                     "### lib/score.js", "## bin/helper.exe (native)", "### Call tree from main", "- none recorded"):
+        assert expected in doc, expected
+    only = jarvis("work_next", project=p, module="m9")
+    assert only["error"]["code"] == "BAD_ARGUMENT"
 
 
 def test_work_tools_need_a_plan(jarvis, tmp_path):

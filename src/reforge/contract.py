@@ -131,6 +131,15 @@ def load_program(path: str) -> dict:
     return program_info()
 
 
+def _managed(t: Target) -> str | None:
+    from . import dotnet
+
+    if dotnet.is_managed(t.path):
+        return ".NET assembly: its logic is managed code. Use dotnet_types and dotnet_read; the " \
+               "function, decompile and xref tools only see the small native start-up stub."
+    return None
+
+
 @tool("Format, architecture, image base, SHA-256, size and project name of the loaded program.", {}, [])
 def program_info() -> dict:
     t = program()
@@ -147,6 +156,7 @@ def program_info() -> dict:
         "project": f"{os.path.basename(t.path)}-{tri['sha256'][:12]}",
         "built_with": tri["built_with"],
         "packed": tri["packing"]["likely_packed"],
+        "managed": _managed(t),
         "decompilers": [k for k, v in dec.backends().items() if v],
         "debug_info": build_index(t).debug_source or None,
     }

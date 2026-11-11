@@ -314,7 +314,7 @@ class Target:
         if self.fmt == "pe" and self.bin.data_directory(
             lief.PE.DataDirectory.TYPES.CLR_RUNTIME_HEADER
         ).rva:
-            hints.append(".NET (managed code: use a .NET decompiler such as ILSpy, not disassembly)")
+            hints.append(".NET (managed code: use dotnet_types and dotnet_read, not disassembly)")
         if b"_MEIPASS" in d or b"PyInstaller" in d:
             hints.append("PyInstaller bundle (Python inside)")
         if b"Nuitka" in d:

@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "reforge"
-version = "0.3.0"
+version = "0.4.0"
 description = "Study a compiled program or game, rebuild it from evidence, and check the rebuild. An MCP tool server for OpenJarvis and other agents."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-dependencies = ["lief>=0.16", "capstone>=5,<6"]
+dependencies = ["lief>=0.16", "capstone>=5,<6", "dnfile>=0.15"]
 
 [project.optional-dependencies]
 decompile = ["angr>=9.2"]

@@ -1,0 +1,173 @@
+""".NET programs (C#, VB, F#): list their types and decompile them back to C#.
+
+Managed code keeps names, types and structure, so decompiling returns something
+close to the original source. Listing types needs ``dnfile``; decompiling needs
+ILSpy's command-line tool (``dotnet tool install -g ilspycmd``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+from typing import Any
+
+from . import store
+from .binary import TargetError
+
+FRAMEWORK = re.compile(
+    r"^(System|Microsoft|mscorlib|netstandard|WindowsBase|Presentation|Newtonsoft|NLog|log4net|"
+    r"Mono\.|ICSharpCode|Ionic|SharpDX|OpenTK|SDL2|Steamworks|NAudio|protobuf|Google\.|Grpc|"
+    r"EntityFramework|AutoMapper|Serilog|RestSharp|Castle|DotNetZip|CefSharp|Xilium|"
+    r"api-ms-|clr|coreclr|hostfxr|hostpolicy|Accessibility|UIAutomation|ReachFramework|"
+    r"DirectWriteForwarder|PenImc|wpfgfx|D3DCompiler|vcruntime|msvcp|ucrtbase)", re.IGNORECASE)
+
+
+def is_managed(path: str) -> bool:
+    """True for a PE file that carries .NET metadata."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(0x400)
+            if head[:2] != b"MZ":
+                return False
+            pe = int.from_bytes(head[0x3C:0x40], "little")
+            if pe + 0x108 > len(head):
+                fh.seek(0)
+                head = fh.read(pe + 0x200)
+            if head[pe : pe + 4] != b"PE\0\0":
+                return False
+            magic = int.from_bytes(head[pe + 24 : pe + 26], "little")
+            dirs = pe + 24 + (112 if magic == 0x20B else 96)
+            clr = dirs + 14 * 8
+            return int.from_bytes(head[clr : clr + 4], "little") != 0
+    except OSError:
+        return False
+
+
+def is_framework(path: str) -> bool:
+    """Assemblies that ship with .NET or are well-known libraries, not the program's own code."""
+    return bool(FRAMEWORK.match(os.path.basename(path)))
+
+
+def _need_managed(path: str) -> str:
+    full = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(full):
+        raise TargetError(f"cannot open {full}: not a file")
+    if not is_managed(full):
+        raise TargetError(f"{os.path.basename(full)} is not a .NET assembly; use the binary_* tools for native code")
+    return full
+
+
+def types(path: str) -> list[dict[str, Any]]:
+    """Every type the assembly defines: full name, kind, base type, number of methods and fields."""
+    full = _need_managed(path)
+    try:
+        import dnfile
+    except ImportError as exc:
+        raise TargetError("listing .NET types needs dnfile: pip install dnfile") from exc
+    pe = dnfile.dnPE(full)
+    try:
+        table = pe.net.mdtables.TypeDef
+        rows = list(table.rows) if table is not None else []
+        out = []
+        for row in rows:
+            name = str(row.TypeName)
+            ns = str(row.TypeNamespace or "")
+            if name == "<Module>":
+                continue
+            flags = int(row.Flags.value) if hasattr(row.Flags, "value") else 0
+            base = ""
+            ext = getattr(row, "Extends", None)
+            if ext is not None and getattr(ext, "row", None) is not None:
+                r = ext.row
+                base = ".".join(x for x in (str(getattr(r, "TypeNamespace", "") or ""), str(getattr(r, "TypeName", ""))) if x)
+            kind = "interface" if flags & 0x20 else "enum" if base == "System.Enum" else \
+                "struct" if base == "System.ValueType" else "delegate" if base == "System.MulticastDelegate" else "class"
+            out.append({
+                "name": f"{ns}.{name}" if ns else name, "kind": kind, "base": base,
+                "methods": len(row.MethodList or []), "fields": len(row.FieldList or []),
+                "generated": name.startswith("<") or "<" in name or "__" in name and name.startswith("_"),
+            })
+        return out
+    finally:
+        pe.close()
+
+
+def find_ilspy() -> str | None:
+    env = os.environ.get("REFORGE_ILSPY")
+    if env and os.path.isfile(env):
+        return env
+    found = shutil.which("ilspycmd")
+    if found:
+        return found
+    for name in ("ilspycmd.exe", "ilspycmd"):
+        cand = os.path.join(os.path.expanduser("~"), ".dotnet", "tools", name)
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def sources(path: str) -> str:
+    """Decompile the whole assembly to a folder of .cs files (once; reused afterwards)."""
+    full = _need_managed(path)
+    tool = find_ilspy()
+    if tool is None:
+        raise TargetError(
+            "decompiling .NET code needs ILSpy's command-line tool. Install the .NET SDK, then run: "
+            "dotnet tool install -g ilspycmd"
+        )
+    with open(full, "rb") as fh:
+        digest = hashlib.sha256(fh.read()).hexdigest()[:16]
+    out = store.home("dotnet", f"{os.path.splitext(os.path.basename(full))[0]}-{digest}")
+    marker = os.path.join(out, ".done")
+    if os.path.exists(marker):
+        return out
+    env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1")
+    proc = subprocess.run([tool, "-p", "-o", out, "--nested-directories", full], capture_output=True,
+                          text=True, timeout=3600, env=env)
+    if not any(n.endswith(".cs") for _b, _d, names in os.walk(out) for n in names):
+        proc = subprocess.run([tool, "-p", "-o", out, full], capture_output=True, text=True, timeout=3600, env=env)
+    if not any(n.endswith(".cs") for _b, _d, names in os.walk(out) for n in names):
+        raise TargetError(f"ILSpy produced no source for {os.path.basename(full)}: {(proc.stderr or proc.stdout)[-300:]}")
+    open(marker, "w").close()
+    return out
+
+
+def source_files(path: str) -> list[tuple[str, int]]:
+    """(relative path, line count) of every decompiled source file, excluding build boilerplate."""
+    root = sources(path)
+    out = []
+    for base, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ("Properties", "obj", "bin")]
+        for n in sorted(names):
+            if n.endswith(".cs") and n != "AssemblyInfo.cs":
+                full = os.path.join(base, n)
+                with open(full, encoding="utf-8", errors="replace") as fh:
+                    count = sum(1 for _ in fh)
+                out.append((os.path.relpath(full, root).replace(os.sep, "/"), count))
+    return sorted(out)
+
+
+def read_source(path: str, name: str, offset: int = 0, max_lines: int = 300) -> dict[str, Any]:
+    """One decompiled file or type, paged. ``name`` is a file path from the listing or a type name."""
+    root = sources(path)
+    files = [f for f, _ in source_files(path)]
+    wanted = name.replace("\\", "/").strip()
+    hit = next((f for f in files if f == wanted), None)
+    if hit is None:
+        tail = wanted.replace(".", "/") + ".cs"
+        short = wanted.split(".")[-1] + ".cs"
+        hit = next((f for f in files if f.endswith(tail)), None) or \
+            next((f for f in files if f.split("/")[-1] == short), None)
+    if hit is None:
+        near = [f for f in files if wanted.split(".")[-1].lower() in f.lower()][:8]
+        raise TargetError(f"no decompiled type or file matches {name!r}."
+                          + (f" Similar: {', '.join(near)}" if near else " Use dotnet_types to list them."))
+    with open(os.path.join(root, hit), encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().splitlines()
+    first = max(0, int(offset))
+    chunk = lines[first : first + max(1, min(int(max_lines), 800))]
+    return {"file": hit, "first_line": first, "total_lines": len(lines),
+            "truncated": first + len(chunk) < len(lines), "code": "\n".join(chunk)}

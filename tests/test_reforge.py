@@ -214,7 +214,7 @@ def test_server_speaks_mcp_over_stdio():
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5, None]
     assert replies[0]["result"]["protocolVersion"] == "2025-03-26"
     names = [t["name"] for t in replies[1]["result"]["tools"]]
-    assert names == list(TOOLS) and len(names) == 27
+    assert names == list(TOOLS) and len(names) == 32
     assert all(t["inputSchema"]["type"] == "object" and t["description"] for t in replies[1]["result"]["tools"])
     assert json.loads(replies[2]["result"]["content"][0]["text"])["format"] == "elf"
     assert replies[3]["result"]["isError"] is True
