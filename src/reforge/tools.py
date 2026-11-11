@@ -153,15 +153,22 @@ def binary_imports(path: str, pattern: str = "") -> dict:
         "path": PATH,
         "pattern": {"type": "string", "description": "Regex or word to filter function names."},
         "sort": {"type": "string", "enum": ["address", "size", "callers", "strings"], "default": "address"},
+        "kind": {"type": "string", "enum": ["program", "library", "runtime", "unknown"],
+                 "description": "Only functions of this kind (see binary_overview)."},
         "offset": OFFSET,
         "limit": {"type": "integer", "default": 60},
     },
     ["path"],
 )
 def binary_functions(path: str, pattern: str = "", sort: str = "address", offset: int = 0,
-                     limit: int = 60) -> dict:
+                     limit: int = 60, kind: str = "") -> dict:
     t = load(path)
     idx = build_index(t)
+    kinds = None
+    if kind:
+        from . import classify
+
+        kinds = classify.classify(t)
     rx = _regex(pattern)
     smap = proj.strings_by_function(t) if sort == "strings" else {}
     rows = []
@@ -172,6 +179,10 @@ def binary_functions(path: str, pattern: str = "", sort: str = "address", offset
         start, end = function_bounds(t, a)
         row = {"name": name, "address": hex(a), "size": end - start,
                "callers": len(idx.calls_to.get(a, []))}
+        if kinds is not None:
+            row["kind"] = kinds[a]["kind"] + (f" ({kinds[a]['library']})" if kinds[a]["library"] else "")
+            if kind and kinds[a]["kind"] != kind:
+                continue
         if smap:
             row["strings"] = len(smap.get(a, []))
         rows.append(row)
@@ -506,28 +517,36 @@ def trace_run(command: str = "", pid: int = 0, path: str = "", functions: list[s
     return trace.trace(command, path, functions, imports, stdin, duration, max_events, nargs, pid)
 
 
+@tool(
+    """How much of an executable is the program's own code, and how much is libraries and
+    runtime: counts and sizes per kind, and which libraries were recognised. Labels are heuristic
+    (names, strings, callers, layout). Use it to avoid reading code the authors did not write.""",
+    {"path": PATH},
+    ["path"],
+)
+def binary_overview(path: str) -> dict:
+    from . import classify
+
+    return classify.overview(load(path))
+
+
+def _register_work() -> None:
+    from . import work
+
+    TOOLS.update(work.TOOLS)
+
+
+_register_work()
+
+
 def call(name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
-    """Run a tool; returns (text, is_error). Never raises."""
-    spec = TOOLS.get(name)
-    if spec is None:
-        return f"unknown tool {name!r}. Available: {', '.join(TOOLS)}", True
-    args = {k: v for k, v in (arguments or {}).items() if v is not None}
-    missing = [k for k in spec["schema"]["required"] if k not in args]
-    if missing:
-        return f"{name} needs: {', '.join(missing)}", True
-    unknown = [k for k in args if k not in spec["schema"]["properties"]]
-    for k in unknown:
-        args.pop(k)
-    try:
-        result = spec["fn"](**args)
-    except TargetError as exc:
-        return str(exc), True
-    except Exception as exc:  # keep the server alive whatever a target contains
-        return f"{name} failed: {type(exc).__name__}: {exc}", True
-    text = result if isinstance(result, str) else json.dumps(result, indent=1, default=str)
-    if len(text) > MAX_CHARS:
-        text = text[:MAX_CHARS] + (
-            f"\n... [cut at {MAX_CHARS} characters of {len(text)}: narrow the request with "
-            "pattern, limit or offset]"
-        )
-    return text, False
+    """Run a tool from the default set; returns (text, is_error). Never raises."""
+    from .server import Server
+
+    global _server
+    if _server is None:
+        _server = Server("default", timeout=3600)
+    return _server.call(name, arguments)
+
+
+_server = None

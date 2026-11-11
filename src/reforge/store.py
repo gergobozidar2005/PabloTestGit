@@ -71,3 +71,67 @@ def set_name(t: Target, addr: int, name: str, note: str = "") -> None:
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump({hex(a): v for a, v in sorted(names.items())}, fh, indent=1)
     os.replace(tmp, _names_file(t))
+
+
+# -- annotations: data names, comments, prototypes, local variable names --------
+
+KINDS = ("data", "comment", "prototype", "variable")
+
+
+def _notes_file(t: Target) -> str:
+    return os.path.join(home("notes"), f"{digest(t)[:32]}.json")
+
+
+def notes(t: Target) -> dict[str, dict[str, str]]:
+    """{kind: {key: value}}; keys are hex addresses, or ``<function>:<old name>`` for variables."""
+    cached = getattr(t, "_notes", None)
+    if cached is None:
+        cached = {k: {} for k in KINDS}
+        try:
+            with open(_notes_file(t), encoding="utf-8") as fh:
+                for kind, entries in json.load(fh).items():
+                    if kind in cached:
+                        cached[kind] = dict(entries)
+        except (OSError, ValueError):
+            pass
+        t._notes = cached  # type: ignore[attr-defined]
+    return cached
+
+
+def set_note(t: Target, kind: str, key: str, value: str) -> str:
+    """Store one annotation (empty value removes it); returns what was there before."""
+    table = notes(t)[kind]
+    before = table.get(key, "")
+    if value:
+        table[key] = value
+    else:
+        table.pop(key, None)
+    tmp = _notes_file(t) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(notes(t), fh, indent=1, sort_keys=True)
+    os.replace(tmp, _notes_file(t))
+    return before
+
+
+def journal(t: Target, tool: str, target: str, before: str, after: str) -> int:
+    """Append one change to the log that makes every edit traceable and reversible."""
+    path = os.path.join(home("journal"), f"{digest(t)[:32]}.jsonl")
+    count = 0
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            count = sum(1 for line in fh if line.strip())
+    import time
+
+    entry = {"id": count + 1, "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "tool": tool,
+             "target": target, "before": before, "after": after}
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+    return entry["id"]
+
+
+def journal_entries(t: Target) -> list[dict]:
+    path = os.path.join(home("journal"), f"{digest(t)[:32]}.jsonl")
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]

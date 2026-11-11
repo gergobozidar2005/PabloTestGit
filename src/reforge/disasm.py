@@ -400,6 +400,9 @@ class Line:
     note: str = ""
     call: str | None = None
     string: str | None = None
+    raw: bytes = b""
+    target: int | None = None  # code address this instruction calls or jumps to
+    data: int | None = None  # data address this instruction refers to
 
 
 def disassemble(t: Target, addr: int, end: int, max_insns: int = 400) -> tuple[list[Line], bool]:
@@ -411,7 +414,7 @@ def disassemble(t: Target, addr: int, end: int, max_insns: int = 400) -> tuple[l
     for insn in _insns(md, t.read(addr, end - addr), addr):
         if len(lines) >= max_insns:
             return lines, True
-        line = Line(insn.address, f"{insn.mnemonic} {insn.op_str}".strip())
+        line = Line(insn.address, f"{insn.mnemonic} {insn.op_str}".strip(), raw=bytes(insn.bytes))
         if insn.id == 0:
             lines.append(line)
             continue
@@ -426,6 +429,7 @@ def disassemble(t: Target, addr: int, end: int, max_insns: int = 400) -> tuple[l
         else:
             call, via, data = _refs(t, insn)
         target = call if call is not None else via
+        line.target, line.data = target, data
         if target is not None:
             label = name_of(t, target)
             if label:

@@ -12,7 +12,11 @@ from .tools import TOOLS, call
 
 USAGE = """reforge {version}
 
-  reforge mcp                      serve the tools to an agent (Jarvis, Claude Code, ...)
+  reforge mcp                      serve the tools to an agent (Claude Code, Cursor, ...)
+  reforge mcp --profile jarvis --home <folder> [--allow-run]
+                                   serve the OpenJarvis RE-specification tool set, keeping
+                                   all saved data in <folder>; --allow-run adds the tools
+                                   that execute programs
   reforge doctor                   show what is installed and what is optional
   reforge jarvis-config            print the entry to put in OpenJarvis' mcp-servers.json
   reforge tools                    list the tools
@@ -36,9 +40,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     cmd = args[0]
     if cmd == "mcp":
-        from .server import serve
+        from .server import Server
 
-        serve()
+        opts = args[1:]
+        profile = "default"
+        if "--profile" in opts:
+            profile = opts[opts.index("--profile") + 1]
+        if "--home" in opts:  # keep caches, names and the change log inside the workspace
+            os.environ["REFORGE_HOME"] = os.path.abspath(opts[opts.index("--home") + 1])
+        if "--program" in opts:
+            from . import contract
+
+            contract.load_program(opts[opts.index("--program") + 1])
+        try:
+            Server(profile, allow_run="--allow-run" in opts).serve()
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 2
         return 0
     if cmd == "_ghidra_import":  # internal: background worker started by the decompiler
         return decompile.ghidra_import(*args[1:4])
@@ -59,7 +77,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"saved names and caches: {store.home()}")
         return 0
     if cmd == "jarvis-config":
-        print(json.dumps([{"name": "reforge", "command": sys.executable, "args": ["-m", "reforge", "mcp"]}], indent=2))
+        home = args[1] if len(args) > 1 else os.path.join("workspace", "re", ".reforge")
+        print(json.dumps([{"name": "reforge", "command": sys.executable,
+                           "args": ["-m", "reforge", "mcp", "--profile", "jarvis", "--home",
+                                    os.path.abspath(home)]}], indent=2))
         return 0
     if cmd not in TOOLS:
         print(f"unknown command {cmd!r}\n\n{USAGE.format(version=__version__)}", file=sys.stderr)
@@ -73,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         params[key.lstrip("-")] = _value(raw)
     text, is_error = call(cmd, params)
     print(text, file=sys.stderr if is_error else sys.stdout)
-    if "frida" in sys.modules:  # its helper threads make a normal interpreter exit noisy
+    if True:  # helper threads of the native libraries make a normal interpreter exit noisy
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(1 if is_error else 0)
