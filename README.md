@@ -8,7 +8,7 @@ agent evidence-backed reverse-engineering tools) and
 [Craft Anything](https://github.com/storytold/craft-anything) (a study, build,
 check loop), in a form built for [OpenJarvis](https://github.com/open-jarvis/openjarvis):
 
-- **Small.** 20 tools instead of 300+, so the model can pick the right one.
+- **Small.** A few dozen tools instead of 300+, so the model can pick the right one.
 - **Short answers.** Every result is paged and capped, to fit a small context window.
 - **No required extras.** Triage, strings, functions, disassembly and
   cross-references work with two pip packages. Decompiling, screenshots and
@@ -50,22 +50,26 @@ pip install -e .                 # core tools only
 pip install -e ".[decompile]"    # + angr decompiler (large download)
 pip install -e ".[visual]"       # + screenshots (Pillow)
 pip install -e ".[trace]"        # + live tracing (Frida)
+pip install -e ".[debug]"        # + DWARF debug information (pyelftools)
 pip install -e ".[all]"          # everything
 reforge doctor                   # shows what is ready
 ```
 
 ## Connect it to OpenJarvis
 
-1. Print the entry for your machine:
+reforge has a tool set made for the OpenJarvis RE integration specification
+(`--profile jarvis`): the specification's tool names, hex-string addresses,
+paged answers under 20 kB, coded errors, a time limit on every call, and write
+tools that return the previous state and log each change.
+
+1. Print the entry for your machine, giving the folder where reforge may keep
+   its data (inside your RE workspace, so nothing is stored elsewhere):
 
    ```bash
-   reforge jarvis-config
+   reforge jarvis-config workspace/re/.reforge
    ```
 
-   It prints something like
-   `[{"name": "reforge", "command": "C:\\...\\python.exe", "args": ["-m", "reforge", "mcp"]}]`.
-
-2. Save that output as `mcp-servers.json` next to your OpenJarvis config
+2. Save the output as `mcp-servers.json` next to your OpenJarvis config
    (`~/.openjarvis/config.toml`, on Windows `C:\Users\<you>\.openjarvis\config.toml`).
 
 3. In `config.toml` add:
@@ -76,12 +80,18 @@ reforge doctor                   # shows what is ready
    servers = "mcp-servers.json"
    ```
 
-4. Restart Jarvis. The 20 tools below appear next to its built-in ones.
+4. Restart Jarvis.
 
-A ready-made example, including optional entries for REA and Craft Anything,
-is in [`integrations/openjarvis/`](integrations/openjarvis/).
+In this profile nothing can run a program. To allow `trace_run`,
+`project_check` and `screen_capture` (for example on the separate server
+machine), add `"--allow-run"` to the `args` list. Write tools are marked
+`readOnlyHint: false` so Jarvis can ask before each one.
 
-For Claude Code: `claude mcp add reforge -- python -m reforge mcp`.
+How the specification's points are met, and what is still open, is in
+[`integrations/openjarvis/RE-INTEGRATION-valasz.md`](integrations/openjarvis/RE-INTEGRATION-valasz.md).
+
+For Claude Code and other agents, the plain tool set takes a file path on every
+call: `claude mcp add reforge -- python -m reforge mcp`.
 
 ## What to ask Jarvis
 
@@ -98,15 +108,35 @@ For Claude Code: `claude mcp add reforge -- python -m reforge mcp`.
 > Rewrite `guess.exe` in Python, then check your version against the original
 > with seeds 1, 2 and 3.
 
+## Studying a whole program
+
+For "go through everything, document it, then rewrite it", the work tools keep
+a queue in the project folder:
+
+| Step | Tool | What happens |
+|---|---|---|
+| 1 | `work_plan` | Inventory every file in the folder, detect the engine, sort the executable's functions into the program's own code, libraries and runtime, and queue the program's functions callees-first. Writes `inventory.md`. |
+| 2 | `work_next` | Hands out the next few undocumented functions with code, strings, and the names and descriptions of what they call. |
+| 3 | `work_submit` | The agent returns a name, description, prototype and confidence for each. |
+| 4 | `work_status` | Share done, what is left, what is low-confidence. Steps 2-3 repeat until nothing is left; the loop can stop and resume in any session. |
+| 5 | `work_report` | Writes `documentation.md`: call tree, every function with prototype, description, callers and callees, and open points. The rewrite is built from this. |
+
+The rewrite and its tests are then the agent's own work, checked with
+`project_check` or `visual_check`.
+
+A real game has thousands of its own functions, so a full pass is thousands of
+model calls. `binary_overview` shows the size of the job first; a `focus` brief
+(`project_brief`) covers one feature at a time for far less.
+
 ## The loop
 
 | Step | Tools | What happens |
 |---|---|---|
 | 1. Brief | `project_brief` (or `target_scan`, `project_study`) | One command: detect engine, compiler and packing, pick the functions that matter, decompile them, and write `brief.md` with a call map, the code, what is still unknown, and a specification template. |
-| 2. Dig | `binary_strings`, `binary_xrefs`, `binary_function`, `binary_decompile`, `binary_disassemble`, `binary_functions`, `binary_imports`, `binary_bytes`, `file_carve` | Follow strings and imports to the code behind a feature, then read it. |
+| 2. Dig | `binary_strings`, `binary_xrefs`, `binary_function`, `binary_decompile`, `binary_disassemble`, `binary_functions`, `binary_classes`, `binary_overview`, `binary_imports`, `binary_bytes`, `file_carve` | Follow strings and imports to the code behind a feature, then read it. |
 | 3. Watch | `trace_run` | Run the program and record real calls, arguments and return values for the functions you name. |
 | 4. Record | `binary_rename`, `evidence_add`, `evidence_list` | Name functions as you understand them; save findings with the addresses that prove them. Both persist between sessions. |
-| 5. Build | Jarvis' own file and code tools | The agent writes the specification from the evidence, then new code from the specification. |
+| 5. Build | The agent's own file and code tools | The agent writes the specification from the evidence, then new code from the specification. |
 | 6. Check | `project_check`, `screen_capture` + `visual_check` | Compare text output and exit codes, or compare screenshots for games and windowed programs. |
 
 ## The tools
@@ -125,6 +155,8 @@ For Claude Code: `claude mcp add reforge -- python -m reforge mcp`.
 | `binary_decompile` | Get C-like pseudocode (needs Ghidra or angr). |
 | `binary_xrefs` | Find every use of a function, import, address or string. |
 | `binary_bytes` | Hex dump data at an address. |
+| `binary_overview` | See how much of the code is the program's own, and which libraries and runtime make up the rest. |
+| `binary_classes` | List C++ classes with their base classes and virtual-method tables. |
 | `binary_rename` | Give a function a name and a note. Saved per program and used by every tool afterwards, including inside decompiled code. |
 | `file_carve` | Find and extract images, audio and archives embedded in a data file. |
 | `trace_run` | Start a program (or attach by pid) and record calls to chosen functions and imports. |
@@ -179,6 +211,26 @@ there.
 can reproduce (title screen, paused level), since animation makes any two
 frames differ.
 
+## Program code, libraries and classes
+
+- **Own code or library.** `binary_overview` and the `kind` filter of
+  `binary_functions` label each function as program, library, runtime or
+  unknown, from four kinds of evidence: its name, the text it uses (zlib, Lua,
+  SDL and other libraries leave recognisable strings), what calls it, and where
+  it sits relative to `main`. This is heuristic. It does not compare code
+  against a signature database, so in a statically linked program some library
+  functions near `main` are still labelled program, and code far from `main`
+  is left as unknown.
+- **C++ classes.** `binary_classes` reads class names, inheritance and
+  virtual-method tables from the type information that C++ compilers emit by
+  default, in both the GCC/Clang/MinGW layout and the Visual C++ layout.
+  Methods are named `Class::vf<slot>` until renamed. Programs built with type
+  information switched off, and classes without virtual methods, leave nothing
+  to read. Fields of a class are not recovered.
+- **Debug information.** A `.pdb` next to a Windows program, or DWARF in a
+  Linux one (`pip install pyelftools`), is loaded automatically and supplies
+  original function names; DWARF also supplies prototypes and source files.
+
 ## Where things are saved
 
 `~/.reforge` (override with `REFORGE_HOME`) holds the scan cache, Ghidra
@@ -214,8 +266,11 @@ example config uses OpenJarvis' `include_tools` to load only the ones you name.
 - On Windows programs without debug symbols, `main` is found by recognising the
   C runtime's start-up code. When that fails nothing is named `main`, and
   `project_brief` chooses functions by the strings they use instead.
-- C++ classes and virtual-method tables are not reconstructed yet; Ghidra's
-  output shows them as raw pointer arithmetic.
+- Class recovery gives names, inheritance and virtual methods, not the fields
+  of each class; decompiled code still shows field access as pointer offsets.
+  The 32-bit Visual C++ layout and macOS programs are not covered.
+- The answers to "is this function the program's own?" are estimates; see
+  above.
 - Managed code (.NET, Java, Python) is better served by a decompiler for that
   runtime; `target_scan` and `binary_triage` point this out.
 

@@ -530,6 +530,48 @@ def binary_overview(path: str) -> dict:
     return classify.overview(load(path))
 
 
+def class_rows(t, pattern: str = "") -> list[dict]:
+    """Classes as plain rows: name, bases and each virtual method with its current name."""
+    from . import cxx
+
+    idx = build_index(t)
+    rx = _regex(pattern)
+    rows = []
+    for c in cxx.classes(t):
+        if rx is not None and not rx.search(c["name"]):
+            continue
+        tables = []
+        for v in c["vtables"]:
+            methods = []
+            for m in v["methods"]:
+                if m.get("address"):
+                    methods.append(f"{m['slot']}: {idx.names.get(m['address'], hex(m['address']))} ({m['address']:#x})")
+                else:
+                    methods.append(f"{m['slot']}: " + ("pure virtual" if m.get("pure") else f"import {m.get('import')}"))
+            tables.append({"vtable": hex(v["address"]), "offset_in_object": v["offset"], "methods": methods})
+        rows.append({"name": c["name"], "bases": c["bases"], "vtables": tables})
+    return rows
+
+
+@tool(
+    """List the C++ classes of a program recovered from its type information: class names, base
+    classes, and each class's table of virtual methods. Virtual methods are named Class::vf<slot>
+    until you rename them. Needs a program built with RTTI (the default for C++); classes without
+    virtual methods do not appear.""",
+    {"path": PATH,
+     "pattern": {"type": "string", "description": "Regex or word to filter class names, e.g. 'Player|Enemy'."},
+     "offset": OFFSET, "limit": {"type": "integer", "default": 25}},
+    ["path"],
+)
+def binary_classes(path: str, pattern: str = "", offset: int = 0, limit: int = 25) -> dict:
+    rows = class_rows(load(path), pattern)
+    chunk, note = _page(rows, offset, limit)
+    out = {"paging": note, "classes": chunk}
+    if not rows and not pattern:
+        out["note"] = "no classes found: not C++, built without RTTI, or no class has virtual methods"
+    return out
+
+
 def _register_work() -> None:
     from . import work
 

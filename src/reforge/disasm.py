@@ -30,6 +30,8 @@ class Index:
     thunks: dict[int, str] = field(default_factory=dict)  # stub address -> import name
     starts: list[int] = field(default_factory=list)  # sorted function starts
     guessed: set[int] = field(default_factory=set)  # starts inferred from code layout
+    debug: dict[int, dict] = field(default_factory=dict)  # names/prototypes from PDB or DWARF
+    debug_source: str = ""
     names: dict[int, str] = field(default_factory=dict)
     sizes: dict[int, int] = field(default_factory=dict)
     truncated: bool = False
@@ -101,7 +103,7 @@ def _refs(t: Target, insn) -> tuple[int | None, int | None, int | None]:
     return call, via, data
 
 
-INDEX_VERSION = 3
+INDEX_VERSION = 4
 
 
 def _index_file(t: Target) -> str:
@@ -268,6 +270,29 @@ def _collect_functions(t: Target, idx: Index) -> None:
             names.setdefault(target, f"sub_{target:x}")
     for addr in idx.guessed:
         names.setdefault(addr, f"sub_{addr:x}")
+    try:  # original names, when the program still has its debug information
+        from . import debuginfo
+
+        idx.debug, idx.debug_source = debuginfo.load(t)
+        for addr, entry in idx.debug.items():
+            if names.get(addr, "sub_").startswith("sub_") and entry.get("name"):
+                names[addr] = entry["name"]
+    except Exception:
+        pass
+    try:  # virtual methods are reached through tables, never called directly
+        from .cxx import method_names
+
+        for addr, label in method_names(t).items():
+            if names.get(addr, "sub_").startswith("sub_"):
+                names[addr] = label
+    except Exception:
+        pass  # class recovery is a bonus; a malformed table must not stop the scan
+    seen_names: dict[str, int] = {}
+    for addr in sorted(names):  # two functions may not share a name: later ones get a suffix
+        label = names[addr]
+        if label in seen_names and not label.startswith("sub_"):
+            names[addr] = f"{label}_{addr:x}"
+        seen_names.setdefault(label, addr)
     for addr, imp in idx.thunks.items():
         names[addr] = f"{imp}@stub"
     if t.section_at(t.entry) is not None and names.get(t.entry, "sub_").startswith("sub_"):

@@ -62,6 +62,7 @@ NAME_MARKS: list[tuple[str, str]] = [
                   r"__cxa_(atexit|finalize)|__stack_chk|_IO_|__GI_|__mingw|_?mainCRTStartup|_?WinMainCRTStartup|"
                   r"__tmainCRTStartup|__security_|_RTC_|__scrt_|_onexit|atexit|__acrt_|__vcrt_|_pei386|"
                   r"__gcc_|__udiv|__div|__mul|__chkstk|_alloca|__main$|tls_\d|__dt_(init|fini)|entry$)"),
+    ("C++ runtime", r"^(std|__cxxabiv1|__gnu_cxx|\(anonymous\)::itanium_demangle|type_info)::"),
     ("C++ runtime", r"^(_?_Z(N?St|N?9__gnu_cxx|N10__cxxabiv)|__cxa_|__gxx_|_Unwind_|\?\?[0-9_].*@std@@|"
                     r"std::|operator (new|delete))"),
     ("zlib", r"^_?(inflate|deflate|adler32|crc32|compress2?|uncompress|zlib|gz(open|read|write|close))"),
@@ -164,8 +165,18 @@ def classify(t: Target) -> dict[int, dict[str, str]]:
         if not changed:
             break
 
+    if root is not None and idx.debug.get(root):
+        # debug information says which object or source file each function came from
+        home_unit = idx.debug[root].get("file") or idx.debug[root].get("object")
+        for a in starts:
+            unit = idx.debug.get(a, {}).get("file") or idx.debug.get(a, {}).get("object")
+            if home_unit and unit == home_unit and a not in out:
+                out[a] = {"kind": "program", "library": "", "evidence": f"debug info: built from {unit}"}
     if root is not None:
+        keep = out.get(root) if out.get(root, {}).get("kind") == "program" else None
         out.pop(root, None)
+        if keep:
+            out[root] = keep
         # start-up code: reachable from the entry point without going through main
         entry = by_name.get("entry") or (t.entry if t.entry in idx.names else None)
         if entry is not None and entry != root:

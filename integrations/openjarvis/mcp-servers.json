@@ -2,6 +2,6 @@
   {
     "name": "reforge",
     "command": "python",
-    "args": ["-m", "reforge", "mcp"]
+    "args": ["-m", "reforge", "mcp", "--profile", "jarvis", "--home", "workspace/re/.reforge"]
   }
 ]

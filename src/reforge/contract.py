@@ -148,6 +148,7 @@ def program_info() -> dict:
         "built_with": tri["built_with"],
         "packed": tri["packing"]["likely_packed"],
         "decompilers": [k for k, v in dec.backends().items() if v],
+        "debug_info": build_index(t).debug_source or None,
     }
 
 
@@ -190,7 +191,8 @@ def get_function(address: str = "", name: str = "") -> dict:
         "address": hex(start),
         "name": _name(t, start),
         "size": end - start,
-        "prototype": notes["prototype"].get(hex(start)) or None,
+        "prototype": notes["prototype"].get(hex(start)) or idx.debug.get(start, {}).get("prototype") or None,
+        "source_file": idx.debug.get(start, {}).get("file") or idx.debug.get(start, {}).get("object") or None,
         "comment": notes["comment"].get(hex(start)) or store.user_names(t).get(start, {}).get("note") or None,
         "callers": len(callers),
         "callees": len(callees),
@@ -410,6 +412,18 @@ def search(pattern: str, kind: str, limit: int = 50) -> dict:
     else:
         raise ContractError("BAD_ARGUMENT", "kind must be bytes, string or name")
     return {"total": total, "items": rows, "has_more": total > len(rows)}
+
+
+@tool(
+    """List C++ classes recovered from the program's type information: name, base classes and
+    virtual-method tables. `filter` is a regex on the class name.""",
+    {"filter": {"type": "string"}, "offset": OFFSET, "limit": {"type": "integer", "default": 20, "maximum": 100}},
+    [],
+)
+def list_classes(filter: str = "", offset: int = 0, limit: int = 20) -> dict:  # noqa: A002
+    from .tools import class_rows
+
+    return _page(class_rows(program(), filter), offset, _limit(limit, 20, 100))
 
 
 @tool("The log of every change made with the write tools: what, where, before and after.",

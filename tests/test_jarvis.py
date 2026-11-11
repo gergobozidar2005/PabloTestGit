@@ -233,3 +233,12 @@ def test_work_loop_documents_a_program_end_to_end(jarvis, tmp_path):
 
 def test_work_tools_need_a_plan(jarvis, tmp_path):
     assert "work_plan first" in jarvis("work_next", project=str(tmp_path))["error"]["message"]
+
+
+def test_classes_and_debug_info_in_the_jarvis_profile(jarvis):
+    info = jarvis("load_program", path=os.path.join(FIX, "classes_msvc_x64.exe"))
+    assert info["debug_info"] == "PDB classes_msvc_x64.pdb"
+    assert [c["name"] for c in jarvis("list_classes", filter="game")["items"]] == ["game::Player", "game::Boss"]
+    fn = jarvis("get_function", name="Timer::tick")
+    assert fn["source_file"] == "msvc_x86_64-windows-msvc.obj"
+    assert jarvis("load_program", path=LINUX)["debug_info"] is None

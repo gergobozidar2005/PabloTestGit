@@ -214,7 +214,7 @@ def test_server_speaks_mcp_over_stdio():
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5, None]
     assert replies[0]["result"]["protocolVersion"] == "2025-03-26"
     names = [t["name"] for t in replies[1]["result"]["tools"]]
-    assert names == list(TOOLS) and len(names) == 26
+    assert names == list(TOOLS) and len(names) == 27
     assert all(t["inputSchema"]["type"] == "object" and t["description"] for t in replies[1]["result"]["tools"])
     assert json.loads(replies[2]["result"]["content"][0]["text"])["format"] == "elf"
     assert replies[3]["result"]["isError"] is True
@@ -324,3 +324,60 @@ def test_ghidra_backend_uses_reforge_names():
     code = run("binary_decompile", path=LINUX, function="main", backend="ghidra")
     assert "decompiled by ghidra" in code and "check_guess(" in code
     assert "sub_11e9(" in code and "FUN_" not in code and "g_401c" in code
+
+
+# -- 0.3: classification, C++ classes, debug information ----------------------
+
+SHAPES = os.path.join(FIX, "shapes_linux_x64")
+MSVC = os.path.join(FIX, "classes_msvc_x64.exe")
+
+
+def test_overview_separates_program_code_from_runtime():
+    out = run("binary_overview", path=LINUX)
+    assert out["by_kind"]["program"]["functions"] == 3
+    assert out["by_kind"]["runtime"]["functions"] >= 10 and "C runtime" in out["libraries"]
+    own = run("binary_functions", path=LINUX, kind="program")["functions"]
+    assert {f["name"] for f in own} == {"main", "sub_11e9", "sub_120e"}
+    win = run("binary_overview", path=WINDOWS)
+    assert win["by_kind"]["program"]["functions"] <= 6 and win["functions"] > 100
+
+
+def test_cpp_classes_itanium_abi():
+    out = run("binary_classes", path=SHAPES, pattern="game|Timer")
+    classes = {c["name"]: c for c in out["classes"]}
+    assert list(classes) == ["Timer", "game::Entity", "game::Player", "game::Boss"]  # bases first
+    assert classes["game::Player"]["bases"] == ["game::Entity"]
+    assert classes["game::Boss"]["bases"] == ["game::Player"]
+    boss = [m.split(" (")[0] for m in classes["game::Boss"]["vtables"][0]["methods"]]
+    player = [m.split(" (")[0] for m in classes["game::Player"]["vtables"][0]["methods"]]
+    assert len(boss) == 5 and len(player) == 4
+    assert boss[3] == player[3] == "3: game::Player::vf3"        # damage() is inherited, not overridden
+    assert boss[2] == "2: game::Boss::vf2" and boss[4] == "4: game::Boss::vf4"
+    assert len(classes["Timer"]["vtables"][0]["methods"]) == 1    # the table ends where the next object begins
+    # virtual methods are functions even though nothing calls them directly
+    assert run("binary_function", path=SHAPES, function="game::Boss::vf4")["strings"] == ["ROAR"]
+
+
+def test_cpp_classes_microsoft_abi_and_pdb_names():
+    out = run("binary_classes", path=MSVC)
+    classes = {c["name"]: c for c in out["classes"]}
+    assert classes["game::Boss"]["bases"] == ["game::Player", "game::Entity"]
+    methods = [m.split(" (")[0] for m in classes["game::Boss"]["vtables"][0]["methods"]]
+    assert methods == ["0: game::Boss::update", "1: game::Player::damage", "2: game::Boss::roar"]  # names from the PDB
+    names = {f["name"] for f in run("binary_functions", path=MSVC)["functions"]}
+    assert {"mainCRTStartup", "Timer::tick", "game::Player::update"} <= names
+
+
+def test_pdb_is_ignored_when_missing_or_damaged(tmp_path):
+    import shutil
+
+    shutil.copy(MSVC, tmp_path / "a.exe")
+    assert "Timer::vf0" in json.dumps(run("binary_classes", path=str(tmp_path / "a.exe")))
+    shutil.copy(MSVC, tmp_path / "b.exe")
+    (tmp_path / "b.pdb").write_bytes(b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00" + b"\xff" * 200)
+    assert "Timer::vf0" in json.dumps(run("binary_classes", path=str(tmp_path / "b.exe")))
+
+
+def test_no_classes_in_a_c_program():
+    out = run("binary_classes", path=LINUX)
+    assert out["classes"] == [] and "no classes found" in out["note"]
