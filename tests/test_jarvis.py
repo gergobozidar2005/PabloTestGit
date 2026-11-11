@@ -283,16 +283,59 @@ def test_inventory_lists_every_file_with_what_it_is(jarvis, install):
     files = {f["path"]: f["what"] for f in out["files"]}
     assert out["files_total"] == len(files) == 8
     assert files["MiniGame.dll"] == ".NET library"
-    assert files["System.Text.Fake.dll"] == ".NET library, framework or well-known library"
+    assert files["System.Text.Fake.dll"] == ".NET library: .NET framework library"
     assert files["bin/helper.exe"] == "native Windows program (x86-64)"
     assert files["bin/engine.dll"] == "native Windows library (x86-64)"
     assert files["resources/app.asar"] == "Electron app archive: 4 files, 3 of them the app's own scripts"
     assert files["Content/pack.zip"] == "ZIP archive: 2 entries (maps)"
     assert files["Content/save.dat"].startswith("compressed or encrypted (entropy ")
     assert files["Content/levels.json"] == "text (json)"
-    modules = {m["path"]: (m["type"], m["own"]) for m in out["code_modules"]}
-    assert modules["System.Text.Fake.dll"] == ("dotnet", False) and modules["resources/app.asar"] == ("js", True)
+    own = {m["path"]: m["type"] for m in out["own_code"]}
+    assert own == {"MiniGame.dll": "dotnet", "bin/helper.exe": "native", "bin/engine.dll": "native",
+                   "resources/app.asar": "js"}
+    assert out["runtime_and_library_code"] == {".NET framework library": 1}
     assert [f["path"] for f in jarvis("folder_inventory", folder=str(install), pattern="asar$")["files"]] == ["resources/app.asar"]
+
+
+def test_whose_code_is_decided_from_manifests_names_and_version_info(tmp_path):
+    """Runtime and third-party files are told apart from the program's own code."""
+    import shutil
+
+    from reforge import inventory
+
+    root = tmp_path / "App"
+    root.mkdir()
+    dll = os.path.join(FIX, "MiniGame.dll")
+    for name in ("App.dll", "Plugin.dll", "Newtonsoft.Json.dll", "System.Memory.dll", "coreclr.dll",
+                 "Assembly-CSharp.dll", "Vendor.Thing.dll"):
+        shutil.copy(dll, root / name)
+    for name in ("App.exe", "SDL2.dll", "libsodium-23.dll", "libfoo-1.dll", "steam_api64.dll", "vcruntime140.dll"):
+        shutil.copy(WINDOWS, root / name)
+    (root / "App.deps.json").write_text(json.dumps({
+        "targets": {".NETCoreApp,Version=v8.0": {
+            "App/1.0.0": {"runtime": {"App.dll": {}}},
+            "Plugin/1.0.0": {"runtime": {"Plugin.dll": {}}},
+            "Vendor.Thing/2.0.0": {"runtime": {"lib/net8.0/Vendor.Thing.dll": {}}}}},
+        "libraries": {"App/1.0.0": {"type": "project"}, "Plugin/1.0.0": {"type": "project"},
+                      "Vendor.Thing/2.0.0": {"type": "package"}}}))
+    inv = inventory.build(str(root))
+    why = {m["path"]: (m["own"], m["why"]) for m in inv["modules"]}
+    assert why["App.dll"] == (True, "the application's own project according to App.deps.json")
+    assert why["Plugin.dll"][0] is True
+    assert why["Vendor.Thing.dll"] == (False, "NuGet package Vendor.Thing")
+    assert why["Newtonsoft.Json.dll"] == (False, "well-known .NET library")
+    assert why["System.Memory.dll"] == (False, ".NET framework library")
+    assert why["coreclr.dll"] == (False, ".NET runtime")
+    assert why["Assembly-CSharp.dll"] == (True, "the game's own code by engine convention")
+    assert why["App.exe"] == (False, ".NET launcher stub (the code is in the .dll of the same name)")
+    assert why["SDL2.dll"] == (False, "SDL") and why["steam_api64.dll"] == (False, "Steam SDK")
+    assert why["libsodium-23.dll"] == (False, "well-known open-source library")
+    assert why["libfoo-1.dll"] == (False, "named like a third-party shared library (lib<name>-<version>.dll)")
+    assert why["vcruntime140.dll"] == (False, "Microsoft C/C++ runtime")
+    md = inventory.markdown(inv)
+    assert "## The program's own code" in md and "## Runtime and library code (not studied)" in md
+    assert inventory.known_library("Game.Libraries.JSON.Newtonsoft.Json.dll") == "well-known .NET library"
+    assert inventory.known_library("Game.Libraries.ReLogic.ReLogic.dll") == ""
 
 
 def test_dotnet_and_asar_tools(jarvis, install):
@@ -331,6 +374,7 @@ def test_work_loop_covers_every_module_of_an_install_folder(jarvis, install, tmp
     plan = jarvis("work_plan", target=str(install), project=p)
     mods = {m["file"]: m for m in plan["modules"]}
     assert set(mods) == {"MiniGame.dll", "bin/helper.exe", "bin/engine.dll", "resources/app.asar"}  # not the framework dll
+    assert "| .NET framework library | 1 |" in open(plan["inventory"], encoding="utf-8").read()
     assert mods["MiniGame.dll"]["units"] == 5 and mods["resources/app.asar"]["units"] == 3
     assert mods["bin/helper.exe"]["units"] >= 3 and mods["bin/engine.dll"]["units"] >= 3   # a dll has no main
     assert plan["files"] == 8 and plan["problems"] == []

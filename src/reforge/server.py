@@ -118,7 +118,10 @@ class Server:
         TIMEOUT error straight away while the work finishes in the background,
         so results that are cached (the code scan) are ready on the next try.
         """
-        if not _busy.acquire(timeout=self.timeout):
+        # a few tools do minutes of one-off work (decompiling a whole program); they get longer
+        limit = max(self.timeout, float(self.registry.get(name, {}).get("timeout", 0))) \
+            if self.timeout >= 60 else self.timeout
+        if not _busy.acquire(timeout=limit):
             return self._fail("TIMEOUT", "still busy with an earlier request; try again shortly")
         box: list[tuple[str, bool]] = []
 
@@ -130,9 +133,9 @@ class Server:
 
         thread = threading.Thread(target=work, daemon=True)
         thread.start()
-        thread.join(self.timeout)
+        thread.join(limit)
         if not box:
-            return self._fail("TIMEOUT", f"{name} did not finish within {self.timeout:g}s. It keeps "
+            return self._fail("TIMEOUT", f"{name} did not finish within {limit:g}s. It keeps "
                               "running in the background; the same request usually succeeds on retry.")
         return box[0]
 

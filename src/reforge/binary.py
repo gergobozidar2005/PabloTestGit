@@ -9,6 +9,7 @@ import hashlib
 import math
 import os
 import re
+import struct
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -196,11 +197,17 @@ class Target:
         """Address of each import pointer (GOT / IAT / lazy pointer) -> imported name."""
         slots: dict[int, str] = {}
         if self.fmt == "pe":
-            for imp in list(self.bin.imports) + list(self.bin.delay_imports):
+            ps = self.bits // 8
+            for imp in self.bin.imports:
                 lib = str(imp.name).rsplit(".", 1)[0]
                 for e in imp.entries:
                     name = f"ordinal_{e.ordinal}" if e.is_ordinal else str(e.name)
                     slots[self._abs(int(e.iat_address))] = f"{lib}!{name}"
+            for imp in self.bin.delay_imports:  # resolved on first use; slots sit in their own table
+                lib = str(imp.name).rsplit(".", 1)[0]
+                for i, e in enumerate(imp.entries):
+                    name = f"ordinal_{e.ordinal}" if e.is_ordinal else str(e.name)
+                    slots[self._abs(int(imp.iat)) + i * ps] = f"{lib}!{name}"
         elif self.fmt == "elf":
             for r in self.bin.relocations:
                 if r.has_symbol and r.symbol.name:
@@ -245,6 +252,34 @@ class Target:
         for f in self.bin.functions:
             put(self._abs(int(f.address)), str(f.name or ""), int(getattr(f, "size", 0) or 0))
         return out
+
+    @lru_cache(maxsize=1)
+    def function_ranges(self) -> list[tuple[int, int]]:
+        """(start, end) of functions the file itself records: unwind tables and sized symbols.
+
+        These are exact, unlike boundaries inferred from the shape of the code.
+        """
+        out: set[tuple[int, int]] = set()
+        if self.fmt == "pe" and self.arch == "x86_64":
+            try:  # .pdata: one 12-byte entry per function that has unwind information
+                entry = self.bin.data_directory(lief.PE.DataDirectory.TYPES.EXCEPTION_TABLE)
+                raw = self.read(self.imagebase + int(entry.rva), int(entry.size))
+                for i in range(0, len(raw) - 11, 12):
+                    begin, end = struct.unpack_from("<II", raw, i)
+                    if begin and begin < end < begin + 0x1000000:
+                        out.add((self.imagebase + begin, self.imagebase + end))
+            except Exception:
+                pass
+        for f in self.bin.functions:
+            size = int(getattr(f, "size", 0) or 0)
+            if size:
+                start = self._abs(int(f.address))
+                out.add((start, start + size))
+        for start, (_name, size) in self.named_functions().items():
+            if size:
+                out.add((start, start + size))
+        code = [(s.va, s.va + s.size) for s in self.sections if s.executable]
+        return sorted(r for r in out if any(lo <= r[0] < hi for lo, hi in code))
 
     @lru_cache(maxsize=1)
     def unnamed_function_starts(self) -> list[int]:

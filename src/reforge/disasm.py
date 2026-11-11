@@ -26,6 +26,7 @@ MAX_CODE_BYTES = 96 * 1024 * 1024
 @dataclass
 class Index:
     calls_to: dict[int, list[int]] = field(default_factory=dict)  # target -> call sites
+    jumps_to: dict[int, list[int]] = field(default_factory=dict)  # target -> sites of direct jumps (tail calls)
     data_to: dict[int, list[int]] = field(default_factory=dict)  # data address -> users
     thunks: dict[int, str] = field(default_factory=dict)  # stub address -> import name
     starts: list[int] = field(default_factory=list)  # sorted function starts
@@ -95,7 +96,8 @@ def _refs(t: Target, insn) -> tuple[int | None, int | None, int | None]:
                     via = addr
                 else:
                     data = addr
-            elif op.type == X86.X86_OP_IMM and not is_branch and t.imagebase >= 0x10000:
+            elif op.type == X86.X86_OP_IMM and not is_branch and t.imagebase >= 0x10000 \
+                    and not insn.group(capstone.CS_GRP_JUMP):
                 # programs loaded at a fixed address refer to data by absolute value
                 imm = op.imm & 0xFFFFFFFFFFFFFFFF
                 if t.imagebase + 0x1000 <= imm < t.image_end and t.section_at(imm) is not None:
@@ -103,7 +105,7 @@ def _refs(t: Target, insn) -> tuple[int | None, int | None, int | None]:
     return call, via, data
 
 
-INDEX_VERSION = 4
+INDEX_VERSION = 7
 
 
 def _index_file(t: Target) -> str:
@@ -156,6 +158,9 @@ def _scan(t: Target) -> Index:
     md = _engine(t)
     idx = Index()
     slots = t.import_slots()
+    shape: dict[int, str] = {}  # first instruction at each guessed start
+    local_branches: set[int] = set()  # targets of nearby jumps: labels inside a function
+    taken: set[int] = set()  # code addresses loaded as pointers
     budget = MAX_CODE_BYTES
     for sec in t.sections:
         if not sec.executable or not sec.size:
@@ -166,6 +171,7 @@ def _scan(t: Target) -> Index:
             idx.truncated = True
         page: dict[int, int] = {}  # arm64: register -> page loaded by adrp
         ended = padded = False  # previous code ended a function / padding followed it
+
         for insn in _insns(md, code, sec.va):
             if insn.id == 0:
                 continue
@@ -180,11 +186,20 @@ def _scan(t: Target) -> Index:
             else:
                 if ended and padded and insn.address % 16 == 0:
                     idx.guessed.add(insn.address)
+                    shape[insn.address] = insn.mnemonic + " " + insn.op_str
                 ended = insn.id in (X86.X86_INS_RET, X86.X86_INS_JMP)
                 padded = False
             call, via, data = _refs(t, insn)
             if call is not None and insn.id == X86.X86_INS_CALL:
                 idx.calls_to.setdefault(call, []).append(insn.address)
+            elif call is not None:  # a direct jmp: a tail call when it lands on another function
+                idx.jumps_to.setdefault(call, []).append(insn.address)
+                if abs(call - insn.address) < 0x8000:
+                    local_branches.add(call)
+            elif insn.group(capstone.CS_GRP_JUMP) and insn.operands and insn.operands[0].type == X86.X86_OP_IMM:
+                target = insn.operands[0].imm & 0xFFFFFFFFFFFFFFFF  # a conditional jump stays inside its function
+                if abs(target - insn.address) < 0x8000:
+                    local_branches.add(target)
             elif via is not None:
                 name = slots.get(via)
                 if insn.id == X86.X86_INS_CALL:
@@ -195,10 +210,44 @@ def _scan(t: Target) -> Index:
                 idx.data_to.setdefault(data, []).append(insn.address)
                 if insn.id == X86.X86_INS_LEA and sec.contains(data) and data % 16 == 0:
                     idx.guessed.add(data)  # address of a function taken as a pointer
+                    taken.add(data)
         if budget <= 0:
             break
+    _prune_guesses(t, idx, shape, local_branches, taken)
     _collect_functions(t, idx)
     return idx
+
+
+_PROLOGUE = re.compile(
+    r"^(push (r|e)?(bp|bx|si|di|1[0-5]|12|13|14|15)\b|push r1[0-5]|sub (r|e)sp,|endbr(32|64)|mov rax, rsp|"
+    r"mov (qword|dword) ptr \[rsp \+ (8|0x10|0x18|0x20)\], (r|e)|mov edi, edi|lea ecx, \[esp \+ 4\]|"
+    r"mov (r11|rax), rsp|push (rbp|ebp))")
+
+
+def _prune_guesses(t: Target, idx: Index, shape: dict[int, str], local_branches: set[int], taken: set[int]) -> None:
+    """Keep only the guessed function starts that hold up.
+
+    A start inferred from padding is dropped when the file's own function table
+    shows it lies inside a function, when a nearby jump lands on it (a label
+    inside a function: compilers pad and align those too), or when the code
+    there does not begin the way functions begin.
+    """
+    ranges = t.function_ranges()
+    begins = [r[0] for r in ranges]
+
+    def inside(addr: int) -> bool:
+        i = bisect_right(begins, addr) - 1
+        return i >= 0 and ranges[i][0] < addr < ranges[i][1]
+
+    keep = set()
+    for addr in idx.guessed:
+        if inside(addr):
+            continue
+        if addr in idx.calls_to or addr in taken:
+            keep.add(addr)
+        elif addr not in local_branches and _PROLOGUE.match(shape.get(addr, "")):
+            keep.add(addr)
+    idx.guessed = keep
 
 
 def _stub_start(t: Target, addr: int) -> int:
@@ -240,6 +289,9 @@ def _arm64_step(t: Target, insn, page: dict[int, int], idx: Index, slots: dict[i
         if slot is not None:
             idx.calls_to.setdefault(slot, []).append(insn.address)
         page.clear()
+    elif insn.id == A64.ARM64_INS_B and ops and ops[0].type == A64.ARM64_OP_IMM and not insn.cc:
+        idx.jumps_to.setdefault(ops[0].imm, []).append(insn.address)
+        page.clear()
     elif insn.id in (A64.ARM64_INS_RET, A64.ARM64_INS_B):
         page.clear()
 
@@ -264,6 +316,9 @@ def _collect_functions(t: Target, idx: Index) -> None:
             sizes[addr] = size
     for addr in t.unnamed_function_starts():
         names.setdefault(addr, f"sub_{addr:x}")
+    for start, end in t.function_ranges():  # exact extents from unwind tables and sized symbols
+        names.setdefault(start, f"sub_{start:x}")
+        sizes.setdefault(start, end - start)
     for target in idx.calls_to:
         sec = t.section_at(target)
         if sec is not None and sec.executable:
@@ -305,6 +360,11 @@ def _collect_functions(t: Target, idx: Index) -> None:
         if main is not None and names.get(main, "sub_").startswith("sub_"):
             names[main] = "main"
             idx.starts = sorted(names)
+    if "SDL_main" not in names.values():
+        sdl = _find_sdl_main(t, idx)
+        if sdl is not None and names.get(sdl, "sub_").startswith("sub_"):
+            names[sdl] = "SDL_main"
+            idx.starts = sorted(names)
 
 
 def _find_main(t: Target) -> int | None:
@@ -328,43 +388,104 @@ def _find_main(t: Target) -> int | None:
 
 
 _EXIT = re.compile(r"(^|!)(exit|_exit|_cexit|_c_exit|ExitProcess|quick_exit)@stub$")
+_ARG_SET = re.compile(r"^(mov|lea|xor|movzx|movsxd) (rcx|ecx|rdx|edx|r8d?),")
+ROOT_NAMES = ("SDL_main", "main", "_main", "wmain", "WinMain", "wWinMain", "main.main")
+
+
+def program_root(t: Target) -> int | None:
+    """Where the program's own code starts: main, or what a framework's main hands over to."""
+    idx = build_index(t)
+    by_name = {name: addr for addr, name in idx.names.items()}
+    return next((by_name[n] for n in ROOT_NAMES if n in by_name), None)
 
 
 def _find_main_windows(t: Target, idx: Index) -> int | None:
     """The C runtime start-up loads argc/argv/envp, calls main, then calls exit.
 
-    Follow the entry point a couple of jumps deep and look for that shape. This
-    is a guess from code layout: when it finds nothing, no function is named main.
+    The start-up routine is found one or two direct jumps or calls from the entry
+    point. It is read straight through, ignoring guessed function boundaries
+    (compilers split it into hot and cold parts), looking for a direct call whose
+    three argument registers were just set and whose result reaches an exit call.
+    This is a guess from code shape: when nothing fits, no function is named main.
     """
     if t.fmt != "pe" or t.arch not in ("x86_64", "x86"):
         return None
-    t._index = idx  # type: ignore[attr-defined]  (function_bounds needs it mid-build)
+    t._index = idx  # type: ignore[attr-defined]  (disassemble needs it mid-build)
     try:
-        todo, seen = [t.entry], set()
-        while todo and len(seen) < 6:
-            start, end = function_bounds(t, todo.pop(0))
-            if start in seen:
-                continue
-            seen.add(start)
-            lines, _ = disassemble(t, start, end, max_insns=1500)
-            for i, ln in enumerate(lines):
-                op, _, arg = ln.text.partition(" ")
-                if op not in ("call", "jmp") or not re.fullmatch(r"0x[0-9a-f]+", arg):
-                    continue
+        def region(start: int, count: int) -> list[Line]:
+            sec = t.section_at(start)
+            if sec is None or not sec.executable:
+                return []
+            return disassemble(t, start, min(sec.va + sec.size, start + count * 12), max_insns=count)[0]
+
+        def direct(ln: Line) -> int | None:
+            op, _, arg = ln.text.partition(" ")
+            if op in ("call", "jmp") and re.fullmatch(r"0x[0-9a-f]+", arg):
                 target = int(arg, 16)
-                if idx.names.get(target, "").endswith("@stub") or target not in idx.names:
-                    continue
-                before = [x.text for x in lines[max(0, i - 5) : i]]
-                if t.bits == 64:
-                    loads = any(b.startswith(("mov rdx,", "mov edx,", "lea rdx,")) for b in before) \
-                        and any(b.startswith(("mov r8,", "mov r8d,", "lea r8,")) for b in before)
-                else:
-                    loads = sum(b.startswith(("push ", "mov dword ptr [esp")) for b in before) >= 3
-                exits = any(x.call and _EXIT.search(x.call) for x in lines[i + 1 : i + 40])
-                if op == "call" and loads and exits:
+                sec = t.section_at(target)
+                if sec is not None and sec.executable and not idx.names.get(target, "").endswith("@stub"):
                     return target
-                if len(seen) + len(todo) < 6:
-                    todo.append(target)
+            return None
+
+        def exits(lines: list[Line], i: int) -> bool:
+            after = lines[i + 1 : i + 45]
+            if any(x.call and _EXIT.search(x.call) for x in after):
+                return True
+            for x in after[:16]:  # exit(result) usually sits at the target of a nearby jump
+                op, _, arg = x.text.partition(" ")
+                if op.startswith("j") and re.fullmatch(r"0x[0-9a-f]+", arg):
+                    if any(y.call and _EXIT.search(y.call) for y in region(int(arg, 16), 8)):
+                        return True
+            return False
+
+        starts = [t.entry]
+        for ln in region(t.entry, 40):
+            target = direct(ln)
+            if target is not None and target not in starts:
+                starts.append(target)
+        for start in starts[:6]:
+            lines = region(start, 700)
+            for i, ln in enumerate(lines):
+                if not ln.text.startswith("call ") or direct(ln) is None:
+                    continue
+                before = [x.text for x in lines[max(0, i - 8) : i]]
+                if t.bits == 64:
+                    regs = {m.group(2)[:2] for b in before if (m := _ARG_SET.match(b))}
+                    loaded = {"rc", "ec"} & regs and {"rd", "ed"} & regs and "r8" in regs
+                else:
+                    stores = sum(bool(re.match(r"mov dword ptr \[esp( \+ (4|8))?\],", b)) for b in before)
+                    loaded = stores >= 3 or sum(b.startswith("push ") for b in before) >= 3
+                # main's result is kept (to pass to exit); a start-up error message's is not
+                kept = any(re.match(r"mov .+, eax$", x.text) for x in lines[i + 1 : i + 7])
+                if loaded and kept and exits(lines, i):
+                    return direct(ln)
+    except TargetError:
+        pass
+    finally:
+        t._index = None  # type: ignore[attr-defined]
+    return None
+
+
+def _find_sdl_main(t: Target, idx: Index) -> int | None:
+    """SDL programs: SDL's own main calls SDL_SetMainReady and then the program's main."""
+    stub = next((a for a, n in idx.names.items() if n.endswith("SDL_SetMainReady@stub")), None)
+    slot = next((a for a, n in t.import_slots().items() if n.endswith("SDL_SetMainReady")), None)
+    sites = sorted(idx.calls_to.get(stub, []) if stub is not None else []) + \
+        sorted(idx.calls_to.get(slot, []) if slot is not None else [])
+    t._index = idx  # type: ignore[attr-defined]
+    try:
+        for site in sites[:4]:
+            sec = t.section_at(site)
+            if sec is None:
+                continue
+            lines = disassemble(t, site, min(sec.va + sec.size, site + 200), max_insns=14)[0]
+            for ln in lines[1:]:
+                op, _, arg = ln.text.partition(" ")
+                if op == "call" and re.fullmatch(r"0x[0-9a-f]+", arg):
+                    target = int(arg, 16)
+                    if not idx.names.get(target, "").endswith("@stub") and t.section_at(target) is not None:
+                        return target
+                    break
     except TargetError:
         pass
     finally:
@@ -528,3 +649,62 @@ def xrefs_to(t: Target, addr: int) -> list[dict]:
                     continue
                 out.append({"from": hex(site), "in_function": where, "kind": kind})
     return sorted(out, key=lambda r: int(r["from"], 16))
+
+
+def call_graph(t: Target) -> tuple[dict[int, set[int]], dict[int, set[int]]]:
+    """(callers, callees) between functions, counting every way one function can lead to another:
+
+    direct calls, tail calls (a jump to another function), taking a function's
+    address (callbacks), and referring to a table of function pointers (a C++
+    vtable or a handler table), which leads to every function in the table.
+    """
+    cached = getattr(t, "_graph", None)
+    if cached is not None:
+        return cached
+    idx = build_index(t)
+    known = {a for a in idx.starts if not idx.names[a].endswith("@stub")}
+    callers: dict[int, set[int]] = {}
+    callees: dict[int, set[int]] = {}
+
+    def owner(site: int) -> int | None:
+        i = bisect_right(idx.starts, site) - 1
+        return idx.starts[i] if i >= 0 and idx.starts[i] in known else None
+
+    def link(src: int | None, dst: int) -> None:
+        if src is not None and src != dst:
+            callers.setdefault(dst, set()).add(src)
+            callees.setdefault(src, set()).add(dst)
+
+    for table in (idx.calls_to, idx.jumps_to):
+        for target, sites in table.items():
+            if target in known:
+                for site in sites:
+                    link(owner(site), target)
+    ps = t.bits // 8
+    relocated: dict[int, int] = {}
+    if t.fmt == "elf":  # position-independent files keep data pointers in relocations
+        for r in t.bin.relocations:
+            if not r.has_symbol and int(r.addend):
+                relocated[int(r.address)] = int(r.addend)
+    for target, sites in idx.data_to.items():
+        if target in known:  # the address of a function is taken: a callback
+            for site in sites:
+                link(owner(site), target)
+            continue
+        sec = t.section_at(target)
+        if sec is None or sec.executable:
+            continue
+        raw = t.read(target, 96 * ps)
+        entries = []
+        for i in range(0, len(raw) - ps + 1, ps):
+            value = relocated.get(target + i) or int.from_bytes(raw[i : i + ps], "little")
+            if value not in known:
+                break
+            entries.append(value)
+        if entries:  # a table of function pointers
+            for site in sites:
+                src = owner(site)
+                for dst in entries:
+                    link(src, dst)
+    t._graph = (callers, callees)  # type: ignore[attr-defined]
+    return callers, callees

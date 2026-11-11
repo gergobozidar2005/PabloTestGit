@@ -185,7 +185,7 @@ def _ghidra_prepare(t: Target, headless: str, cache: str) -> None:
                 [sys.executable, "-m", "reforge", "_ghidra_import", headless, cache, t.path],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, **flags,
             )
-    wait = float(os.environ.get("REFORGE_GHIDRA_WAIT", "240"))
+    wait = float(os.environ.get("REFORGE_GHIDRA_WAIT", "75"))  # stay under the per-call time limit
     deadline = time.time() + wait
     while time.time() < deadline:
         if os.path.exists(done):

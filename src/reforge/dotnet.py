@@ -120,19 +120,76 @@ def sources(path: str) -> str:
         )
     with open(full, "rb") as fh:
         digest = hashlib.sha256(fh.read()).hexdigest()[:16]
-    out = store.home("dotnet", f"{os.path.splitext(os.path.basename(full))[0]}-{digest}")
+    # debug symbols next to the assembly give back the original names of local variables
+    pdb = os.path.splitext(full)[0] + ".pdb"
+    has_pdb = os.path.isfile(pdb)
+    out = store.home("dotnet", f"{os.path.splitext(os.path.basename(full))[0]}-{digest}" + ("-pdb" if has_pdb else ""))
     marker = os.path.join(out, ".done")
     if os.path.exists(marker):
         return out
     env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1")
-    proc = subprocess.run([tool, "-p", "-o", out, "--nested-directories", full], capture_output=True,
-                          text=True, timeout=3600, env=env)
-    if not any(n.endswith(".cs") for _b, _d, names in os.walk(out) for n in names):
-        proc = subprocess.run([tool, "-p", "-o", out, full], capture_output=True, text=True, timeout=3600, env=env)
+    # --disable-updatecheck: no network access; -r: resolve the assembly's dependencies from its own folder
+    base = [tool, "--disable-updatecheck", "-r", os.path.dirname(full), "-p", "-o", out]
+    proc = None
+    for extra in ((["-usepdb"] if has_pdb else []) + ["--nested-directories"], ["--nested-directories"], []):
+        proc = subprocess.run([*base, *extra, full], capture_output=True, text=True, timeout=3600, env=env)
+        if any(n.endswith(".cs") for _b, _d, names in os.walk(out) for n in names):
+            break
     if not any(n.endswith(".cs") for _b, _d, names in os.walk(out) for n in names):
         raise TargetError(f"ILSpy produced no source for {os.path.basename(full)}: {(proc.stderr or proc.stdout)[-300:]}")
     open(marker, "w").close()
     return out
+
+
+def embedded_assemblies(path: str) -> list[str]:
+    """.NET assemblies stored inside this one as resources (how some games ship their libraries)."""
+    root = sources(path)
+    found = []
+    for base, _dirs, names in os.walk(root):
+        for n in sorted(names):
+            full = os.path.join(base, n)
+            if n.lower().endswith((".dll", ".exe")) and is_managed(full):
+                found.append(full)
+    return found
+
+
+# The .NET host's launcher holds 8 bytes (offset of the bundle, zero when there is none)
+# followed by this fixed marker.
+BUNDLE_SIGNATURE = bytes.fromhex("8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae")
+
+
+def is_single_file_bundle(path: str) -> bool:
+    """A .NET "single file" program: a native launcher with all assemblies packed inside it."""
+    try:
+        if os.path.getsize(path) > 2 * 1024**3:
+            return False
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return False
+    at = data.find(BUNDLE_SIGNATURE)
+    return at >= 8 and int.from_bytes(data[at - 8 : at], "little") != 0
+
+
+def unbundle(path: str) -> list[str]:
+    """Unpack a single-file .NET program; returns the assemblies that were inside."""
+    full = os.path.abspath(os.path.expanduser(path))
+    tool = find_ilspy()
+    if tool is None:
+        raise TargetError("unpacking a single-file .NET program needs ILSpy: dotnet tool install -g ilspycmd")
+    with open(full, "rb") as fh:
+        digest = hashlib.sha256(fh.read()).hexdigest()[:16]
+    out = store.home("dotnet", f"{os.path.splitext(os.path.basename(full))[0]}-{digest}-bundle")
+    marker = os.path.join(out, ".done")
+    if not os.path.exists(marker):
+        env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1")
+        proc = subprocess.run([tool, "--disable-updatecheck", "-d", "-o", out, full], capture_output=True,
+                              text=True, timeout=3600, env=env)
+        if not any(n.lower().endswith(".dll") for n in os.listdir(out)):
+            raise TargetError(f"could not unpack {os.path.basename(full)}: {(proc.stderr or proc.stdout)[-300:]}")
+        open(marker, "w").close()
+    return sorted(os.path.join(base, n) for base, _d, names in os.walk(out) for n in names
+                  if n.lower().endswith((".dll", ".exe")) and is_managed(os.path.join(base, n)))
 
 
 def source_files(path: str) -> list[tuple[str, int]]:

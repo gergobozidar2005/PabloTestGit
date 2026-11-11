@@ -106,7 +106,7 @@ def study(target: str, project: str) -> dict[str, Any]:
     result["index_truncated"] = idx.truncated
     md += ["## Code", f"{len(funcs)} functions found"
            + (" (code larger than the scan limit: list is partial)" if idx.truncated else ""), ""]
-    roots = [a for a in idx.starts if idx.names[a] in ("main", "_main", "WinMain", "wmain", "entry")]
+    roots = [a for a in idx.starts if idx.names[a] in ("SDL_main", "main", "_main", "WinMain", "wmain", "entry")]
     if roots:
         md.append("### Start of the program")
         for a in roots[:3]:

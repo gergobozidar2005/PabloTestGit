@@ -14,7 +14,7 @@ import re
 from typing import Any, Callable
 
 from . import decompile as dec
-from . import store
+from . import limits, store
 from .binary import Target, TargetError, load
 from .disasm import (
     build_index,
@@ -253,9 +253,7 @@ def decompile(address: str, max_lines: int = 400, offset: int = 0, backend: str 
     lines = _annotate(t, start, code).rstrip().splitlines()
     n = _limit(max_lines, 400, 400)
     first = max(0, int(offset or 0))
-    chunk = lines[first : first + n]
-    while chunk and len("\n".join(chunk)) > MAX_BYTES - 600:
-        chunk = chunk[: len(chunk) * 3 // 4]
+    chunk = limits.fit_lines(lines[first : first + n], MAX_BYTES - 4000)
     return {
         "address": hex(start),
         "name": _name(t, start),

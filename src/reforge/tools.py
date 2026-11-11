@@ -9,9 +9,10 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections import Counter
 from typing import Any, Callable
 
-from . import assets, brief, decompile, store, trace, visual
+from . import assets, brief, decompile, limits, store, trace, visual
 from . import project as proj
 from .binary import TargetError, load
 from .disasm import (
@@ -25,6 +26,7 @@ from .disasm import (
 )
 
 MAX_CHARS = int(os.environ.get("REFORGE_MAX_CHARS", "12000"))
+CODE_BYTES = min(MAX_CHARS, 12000) - 2500  # encoded size of the code inside one answer
 
 TOOLS: dict[str, dict[str, Any]] = {}
 
@@ -592,7 +594,11 @@ def folder_inventory(folder: str, pattern: str = "", offset: int = 0, limit: int
     chunk, note = _page(rows, offset, limit)
     return {"folder": inv["folder"], "files_total": inv["file_count"], "bytes_total": inv["total_bytes"],
             "engines": [e["engine"] for e in inv["engines"]],
-            "code_modules": inv["modules"][:40], "paging": note, "files": chunk}
+            "own_code": [{"path": m["path"], "type": m["type"], "size": m["size"], "why": m["why"]}
+                         for m in inv["modules"] if m["own"]][:60],
+            "loose_scripts": len(inv.get("scripts", [])),
+            "runtime_and_library_code": dict(Counter(m["why"] for m in inv["modules"] if not m["own"]).most_common(25)),
+            "paging": note, "files": chunk}
 
 
 @tool(
@@ -630,11 +636,13 @@ def dotnet_read(path: str, type: str, offset: int = 0, max_lines: int = 250) -> 
     from . import dotnet
 
     out = dotnet.read_source(path, type, offset, max_lines)
-    if len(out["code"]) > MAX_CHARS - 500:
-        keep = out["code"][: MAX_CHARS - 500].rsplit("\n", 1)[0]
+    lines = out["code"].split("\n")
+    kept = limits.fit_lines(lines, CODE_BYTES)
+    if len(kept) < len(lines) or kept != lines[: len(kept)]:
         out["truncated"] = True
-        out["next_offset"] = out["first_line"] + keep.count("\n") + 1
-        out["code"] = keep
+        out["code"] = "\n".join(kept)
+    if out["truncated"]:
+        out["next_offset"] = out["first_line"] + len(kept)
     return out
 
 
@@ -667,18 +675,25 @@ def asar_list(path: str, pattern: str = "", everything: bool = False, offset: in
 def asar_read(path: str, file: str, offset: int = 0, max_lines: int = 250) -> dict:
     from . import asar
 
-    lines = asar.read(path, file).decode("utf-8", "replace").splitlines()
+    # minified bundles are one enormous line: page by readable pieces rather than by lines
+    pieces = [line for part in limits.slices(asar.read(path, file).decode("utf-8", "replace"), max_lines=1,
+                                             budget=CODE_BYTES - 200) for line in [part]]
     first = max(0, int(offset))
-    chunk = lines[first : first + max(1, min(int(max_lines), 800))]
-    text = "\n".join(chunk)[: MAX_CHARS - 500]
-    return {"file": file, "first_line": first, "total_lines": len(lines),
-            "truncated": first + len(chunk) < len(lines) or len(text) < len("\n".join(chunk)), "code": text}
+    kept = limits.fit_lines(pieces[first : first + max(1, min(int(max_lines), 800))], CODE_BYTES)
+    out = {"file": file, "first_line": first, "total_lines": len(pieces),
+           "truncated": first + len(kept) < len(pieces), "code": "\n".join(kept)}
+    if out["truncated"]:
+        out["next_offset"] = first + len(kept)
+    return out
 
 
 def _register_work() -> None:
     from . import work
 
     TOOLS.update(work.TOOLS)
+    # tools whose first call does minutes of one-off work get a longer time limit
+    for name, seconds in (("dotnet_read", 570), ("project_brief", 300), ("project_study", 300)):
+        TOOLS[name]["timeout"] = seconds
 
 
 _register_work()

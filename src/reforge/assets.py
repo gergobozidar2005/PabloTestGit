@@ -86,6 +86,24 @@ ENGINES: list[tuple[str, list[str], str]] = [
         "near-original C#. Assets are .xnb files.",
     ),
     (
+        "MonoGame / FNA",
+        ["*monogame.framework.dll"],
+        "Logic is .NET bytecode in the game's own .exe/.dll: dotnet_types and dotnet_read return "
+        "near-original C#.",
+    ),
+    (
+        "FNA",
+        ["*fna.dll"],
+        "Logic is .NET bytecode in the game's own .exe/.dll: dotnet_types and dotnet_read return "
+        "near-original C#.",
+    ),
+    (
+        ".NET application",
+        ["*.runtimeconfig.json"],
+        "A .NET program: its logic is in the application's own .dll files next to the launcher "
+        ".exe. work_plan finds them; dotnet_read returns near-original C#.",
+    ),
+    (
         "Flutter",
         ["*flutter_assets*"],
         "Dart code is AOT-compiled into libapp.so / App; REA has Flutter-specific tools.",

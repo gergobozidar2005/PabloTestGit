@@ -263,7 +263,7 @@ def test_brief_writes_a_draft_specification(tmp_path):
                      "### sub_120e (0x120e", "'Too low!'", "## Still unknown",
                      "unnamed functions: sub_120e", "## Specification (fill this in)"):
         assert expected in text, expected
-    assert "3 of 17 functions" in text
+    assert "3 of 10 functions" in text
 
 
 def test_brief_focus_selects_by_string_and_rejects_no_match(tmp_path):
@@ -335,7 +335,7 @@ MSVC = os.path.join(FIX, "classes_msvc_x64.exe")
 def test_overview_separates_program_code_from_runtime():
     out = run("binary_overview", path=LINUX)
     assert out["by_kind"]["program"]["functions"] == 3
-    assert out["by_kind"]["runtime"]["functions"] >= 10 and "C runtime" in out["libraries"]
+    assert out["by_kind"]["runtime"]["functions"] >= 5 and "C runtime" in out["libraries"]
     own = run("binary_functions", path=LINUX, kind="program")["functions"]
     assert {f["name"] for f in own} == {"main", "sub_11e9", "sub_120e"}
     win = run("binary_overview", path=WINDOWS)

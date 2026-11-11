@@ -14,7 +14,7 @@ from typing import Any
 
 from . import decompile, project, store
 from .binary import Target, TargetError, load
-from .disasm import Index, build_index, disassemble, function_bounds, function_summary
+from .disasm import Index, build_index, disassemble, function_bounds, function_summary, program_root
 
 
 def _callees(t: Target, idx: Index, addr: int, memo: dict[int, list[int]]) -> list[int]:
@@ -52,7 +52,7 @@ def choose(t: Target, focus: str = "", limit: int = 12) -> tuple[list[int], int 
     idx = build_index(t)
     smap = project.strings_by_function(t)
     by_name = {idx.names[a]: a for a in idx.starts}
-    root = next((by_name[n] for n in ("main", "_main", "wmain", "WinMain", "wWinMain") if n in by_name), None)
+    root = program_root(t)
     score: dict[int, float] = {}
     if root is not None:
         for level, addr in call_tree(t, root, depth=4):

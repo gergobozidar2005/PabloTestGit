@@ -26,9 +26,17 @@ import os
 import time
 from typing import Any
 
-from . import asar, classify, decompile, dotnet, inventory, store
+from . import asar, classify, decompile, dotnet, inventory, limits, store
 from .binary import Target, TargetError, load
-from .disasm import build_index, disassemble, forget_index, function_bounds, function_summary, resolve
+from .disasm import (
+    build_index,
+    disassemble,
+    forget_index,
+    function_bounds,
+    function_summary,
+    program_root,
+    resolve,
+)
 from .project import strings_by_function
 
 TOOLS: dict[str, dict[str, Any]] = {}
@@ -100,30 +108,7 @@ def _order(t: Target, wanted: set[int]) -> list[int]:
     return out
 
 
-CHUNK_LINES = 250
-CHUNK_CHARS = 9000
-
-
-def _slices(text: str) -> list[str]:
-    """Cut text into pieces small enough to read in one go (also splits minified one-liners)."""
-    out: list[str] = []
-    cur: list[str] = []
-    size = 0
-    for line in text.splitlines() or [""]:
-        while len(line) > CHUNK_CHARS:
-            if cur:
-                out.append("\n".join(cur))
-                cur, size = [], 0
-            out.append(line[:CHUNK_CHARS])
-            line = line[CHUNK_CHARS:]
-        if cur and (len(cur) >= CHUNK_LINES or size + len(line) > CHUNK_CHARS):
-            out.append("\n".join(cur))
-            cur, size = [], 0
-        cur.append(line)
-        size += len(line) + 1
-    if cur:
-        out.append("\n".join(cur))
-    return out
+_slices = limits.slices
 
 
 def _file_sha(path: str) -> str:
@@ -141,6 +126,9 @@ def _unit_text(module: dict[str, Any], unit: str) -> str:
     name, _, index = unit.rpartition("#")
     if module["type"] == "dotnet":
         with open(os.path.join(dotnet.sources(module["path"]), name), encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    elif module["type"] == "scripts":
+        with open(os.path.join(module["path"], *name.split("/")), encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     else:
         text = asar.read(module["path"], name).decode("utf-8", "replace")
@@ -218,9 +206,6 @@ def work_plan(target: str, project: str, scope: str = "program", include_librari
         chosen = [{"path": os.path.relpath(full, inv["folder"]).replace(os.sep, "/"), "type": _kind_of(full)}]
     else:
         chosen = [m for m in inv["modules"] if m["own"] or include_libraries]
-        # a .NET launcher stub next to its assembly holds no program logic
-        managed = {os.path.splitext(m["path"])[0].lower() for m in chosen if m["type"] == "dotnet"}
-        chosen = [m for m in chosen if not (m["type"] == "native" and os.path.splitext(m["path"])[0].lower() in managed)]
         if not chosen:
             raise TargetError(f"no code modules found under {full}; see what is there with target_scan")
     skipped = [m["path"] for m in chosen[max(1, int(max_modules)):]]
@@ -233,25 +218,60 @@ def work_plan(target: str, project: str, scope: str = "program", include_librari
         old_modules = {m["sha256"]: m["id"] for m in old.get("modules", [])}
     except TargetError:
         pass
-    modules = []
-    problems = []
+    modules: list[dict[str, Any]] = []
+    problems: list[str] = []
     done: dict[str, Any] = {}
-    for n, m in enumerate(chosen):
-        path = os.path.join(inv["folder"], *m["path"].split("/"))
-        try:
-            units, found = _plan_module(path, m["type"], scope)
-        except TargetError as exc:
-            problems.append(f"{m['path']}: {exc}")
-            continue
-        sha = _file_sha(path)
-        mid = f"m{n + 1}"
+
+    def add(path: str, name: str, kind: str, sha: str, units: list[str], found: dict[str, Any]) -> None:
+        mid = f"m{len(modules) + 1}"
         if sha in old_modules:  # keep what was documented for the same file before
             prefix = old_modules[sha] + "|"
             for key, value in previous.items():
                 if key.startswith(prefix):
                     done[f"{mid}|{key[len(prefix):]}"] = value
-        modules.append({"id": mid, "path": path, "name": m["path"], "type": m["type"], "sha256": sha,
+        modules.append({"id": mid, "path": path, "name": name, "type": kind, "sha256": sha,
                         "units": units, "found": found})
+
+    def add_file(path: str, name: str, kind: str) -> None:
+        try:
+            units, found = _plan_module(path, kind, scope)
+        except TargetError as exc:
+            problems.append(f"{name}: {exc}")
+            return
+        add(path, name, kind, _file_sha(path), units, found)
+
+    for m in chosen:
+        path = os.path.join(inv["folder"], *m["path"].split("/"))
+        if m["type"] == "bundle":  # a single-file .NET program: study the assemblies packed inside it
+            try:
+                inner = dotnet.unbundle(path)
+            except TargetError as exc:
+                problems.append(f"{m['path']}: {exc}")
+                continue
+            for inside in inner:
+                base = os.path.basename(inside)
+                if include_libraries or not (inventory.known_library(base) or dotnet.is_framework(inside)):
+                    add_file(inside, f"{m['path']} > {base}", "dotnet")
+            continue
+        add_file(path, m["path"], m["type"])
+        if m["type"] == "dotnet" and modules and modules[-1]["path"] == path:
+            # some programs (Terraria is one) keep their own libraries inside the main assembly
+            for inside in dotnet.embedded_assemblies(path):
+                base = os.path.basename(inside)
+                if include_libraries or not inventory.known_library(base):
+                    add_file(inside, f"{m['path']} > {base}", "dotnet")
+    if os.path.isdir(full) and inv.get("scripts"):
+        units = []
+        for rel in inv["scripts"]:
+            try:
+                with open(os.path.join(inv["folder"], *rel.split("/")), encoding="utf-8", errors="replace") as fh:
+                    units += [f"{rel}#{k}" for k in range(len(_slices(fh.read())))]
+            except OSError:
+                continue
+        import hashlib
+
+        listing = hashlib.sha256("\n".join(inv["scripts"]).encode()).hexdigest()
+        add(inv["folder"], "loose script files", "scripts", listing, units, {"scripts": len(inv["scripts"])})
     if not modules:
         raise TargetError("none of the code modules could be planned: " + "; ".join(problems))
     state = {"folder": inv["folder"], "scope": scope, "created": time.strftime("%Y-%m-%d %H:%M"),
@@ -274,6 +294,7 @@ def work_plan(target: str, project: str, scope: str = "program", include_librari
         else:
             note = f"{f['scripts']} script files"
         md.append(f"| `{m['name']}` | {m['type']} | {len(m['units'])} | {note} |")
+    md += ["", f"{sum(len(m['units']) for m in modules):,} units in total."]
     md += [f"- not planned: {p}" for p in problems]
     if skipped:
         md.append(f"- over the module limit, not queued: {', '.join(skipped)}")
@@ -337,7 +358,7 @@ def _native_items(state: dict[str, Any], module: dict[str, Any], units: list[str
             start, end = function_bounds(t, a)
             lines, _ = disassemble(t, start, end, max_insns=2000)
             body = "\n".join(f"{ln.address:x}: {ln.text}" + (f" ; {ln.note}" if ln.note else "") for ln in lines)
-        text = "\n".join(body.rstrip().splitlines()[: max(10, int(max_lines))])[:budget]
+        text = "\n".join(limits.fit_lines(body.rstrip().splitlines()[: max(10, int(max_lines))], budget))
         items.append({"unit": f"{module['id']}|{hex(a)}", "module": module["name"], "type": "native function",
                       "address": hex(a), "name": summary["name"], "size": summary["size_bytes"],
                       "called_by": summary["called_by"][:6], "calls": calls,
@@ -371,7 +392,7 @@ def work_next(project: str, count: int = 3, max_lines: int = 120, module: str = 
     first = _module(state, todo[0].split("|", 1)[0])
     batch = [k for k in todo if k.startswith(first["id"] + "|")][:n]  # one module per call
     units = [k.split("|", 1)[1] for k in batch]
-    budget = max(1500, 15000 // len(batch))
+    budget = max(1500, limits.ANSWER_BYTES // len(batch))
     backend = ""
     if first["type"] == "native":
         items, backend = _native_items(state, first, units, max_lines, budget)
@@ -381,9 +402,10 @@ def work_next(project: str, count: int = 3, max_lines: int = 120, module: str = 
         for u in units:  # a slice is always given whole; fewer units are returned when they are long
             name, _, k = u.rpartition("#")
             text = _unit_text(first, u)
-            if items and used + len(text) > 15000:
+            cost = limits.encoded(text)
+            if items and used + cost > limits.ANSWER_BYTES:
                 break
-            used += len(text)
+            used += cost
             parts = sum(1 for x in first["units"] if x.rpartition("#")[0] == name)
             items.append({"unit": f"{first['id']}|{u}", "module": first["name"],
                           "type": "C# source" if first["type"] == "dotnet" else "script",
@@ -512,7 +534,7 @@ def work_report(project: str) -> dict:
             t = _native(m)
             idx = build_index(t)
             by_name = {idx.names[a]: a for a in idx.starts}
-            root = next((by_name[n] for n in ("main", "_main", "wmain", "WinMain", "wWinMain") if n in by_name), None)
+            root = program_root(t)
             if root is not None:
                 md += ["### Call tree from main", "", "```"]
                 for level, a in call_tree(t, root, depth=4, limit=150):
@@ -671,7 +693,8 @@ def rebuild_next(project: str, task: str = "") -> dict:
                       "prototype": (d or {}).get("prototype") or None,
                       "confidence": (d or {}).get("confidence")})
     how = {"native": "binary_decompile / decompile with the unit's address",
-           "dotnet": "dotnet_read with the file name", "js": "asar_read with the file name"}[module["type"]]
+           "dotnet": "dotnet_read with the file name", "js": "asar_read with the file name",
+           "scripts": "your own file tools; the files are under original_module"}[module["type"]]
     return {"task": chosen["id"], "title": chosen["title"], "status": chosen["status"], "note": chosen["note"],
             "language": plan["language"], "write_to": plan["output"], "original_module": module["path"],
             "reread_original_with": how, "units": units, "remaining": len(open_tasks)}
@@ -715,3 +738,7 @@ def rebuild_status(project: str) -> dict:
             "failing_tasks": [{"task": t["id"], "title": t["title"], "note": t["note"]}
                               for t in plan["tasks"] if t["status"] == "failing"][:30],
             "complete": counts["tested"] == total}
+
+
+# planning decompiles whole assemblies once; give it more than the default time limit
+TOOLS["work_plan"]["timeout"] = 570
