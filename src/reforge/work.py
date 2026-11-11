@@ -343,6 +343,8 @@ def _native_items(state: dict[str, Any], module: dict[str, Any], units: list[str
                       "called_by": summary["called_by"][:6], "calls": calls,
                       "strings": [s[:80] for _x, s in smap.get(a, [])][:12],
                       "code": text, "code_truncated": len(text) < len(body.rstrip())})
+        if items[-1]["code_truncated"]:
+            items[-1]["rest"] = "long function: read all of it with binary_decompile / decompile at this address"
     return items, backend
 
 
@@ -375,13 +377,17 @@ def work_next(project: str, count: int = 3, max_lines: int = 120, module: str = 
         items, backend = _native_items(state, first, units, max_lines, budget)
     else:
         items = []
-        for u in units:
+        used = 0
+        for u in units:  # a slice is always given whole; fewer units are returned when they are long
             name, _, k = u.rpartition("#")
             text = _unit_text(first, u)
-            cut = text[:budget]
+            if items and used + len(text) > 15000:
+                break
+            used += len(text)
+            parts = sum(1 for x in first["units"] if x.rpartition("#")[0] == name)
             items.append({"unit": f"{first['id']}|{u}", "module": first["name"],
                           "type": "C# source" if first["type"] == "dotnet" else "script",
-                          "file": name, "slice": int(k), "code": cut, "code_truncated": len(cut) < len(text)})
+                          "file": name, "part": f"{int(k) + 1} of {parts}", "code": text})
     out = {"remaining": len(todo), "of": len(_keys(state)), "module": first["name"], "units": items,
            "next": "call work_submit for each unit, then work_next again"}
     if backend:
@@ -555,3 +561,157 @@ def work_report(project: str) -> dict:
         fh.write("\n".join(md) + "\n")
     return {"file": path, "documented": len(covered), "total": len(keys), "complete": not missing_all,
             "low_confidence": len(low)}
+
+
+# -- the rewrite ---------------------------------------------------------------
+
+STATES = ("todo", "written", "tested", "failing")
+
+
+def _rebuild(project: str) -> dict[str, Any]:
+    path = os.path.join(_dir(project), "rebuild.json")
+    if not os.path.exists(path):
+        raise TargetError("no rewrite plan yet; run rebuild_plan first")
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _save_rebuild(project: str, plan: dict[str, Any]) -> None:
+    path = os.path.join(_dir(project), "rebuild.json")
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(plan, fh, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+@tool(
+    """After the study: turn the documentation into a list of rewrite tasks. One task per C#
+    source file or script file, and one per group of related native functions (a function with
+    the helpers only it uses). Tasks are ordered so that what others depend on comes first.
+    Writes rebuild.json; the code itself is written by the agent with its own file tools.""",
+    {"project": PROJECT,
+     "language": {"type": "string", "description": "Language of the rewrite, e.g. 'C#', 'Rust', 'Python'."},
+     "output": {"type": "string", "description": "Folder the new code will be written to."}},
+    ["project", "language", "output"], writes=True,
+)
+def rebuild_plan(project: str, language: str, output: str) -> dict:
+    state = _state(project)
+    done = state["done"]
+    missing = sum(1 for k in _keys(state) if k not in done)
+    tasks: list[dict[str, Any]] = []
+    for m in state["modules"]:
+        if m["type"] != "native":
+            by_file: dict[str, list[str]] = {}
+            for u in m["units"]:
+                by_file.setdefault(u.rpartition("#")[0], []).append(f"{m['id']}|{u}")
+            for name, units in by_file.items():
+                tasks.append({"title": f"{m['name']}: {name}", "module": m["id"], "units": units})
+            continue
+        t = _native(m)
+        idx = build_index(t)
+        by_name = {idx.names[a]: a for a in idx.starts}
+        units = [int(u, 16) for u in m["units"]]
+        inside = set(units)
+        callers: dict[int, set[int]] = {a: set() for a in units}
+        for a in units:
+            for c in function_summary(t, a)["calls"]:
+                b = by_name.get(c)
+                if b in inside and b != a:
+                    callers[b].add(a)
+        owner: dict[int, int] = {}
+        for a in units:  # a helper with exactly one caller is rewritten together with that caller
+            cur, hops = a, 0
+            while len(callers[cur]) == 1 and hops < 50:
+                cur, hops = next(iter(callers[cur])), hops + 1
+            owner[a] = cur
+        groups: dict[int, list[int]] = {}
+        for a in units:  # the queue is callees-first, so groups come out in a buildable order
+            groups.setdefault(owner[a], []).append(a)
+        for lead, members in groups.items():
+            tasks.append({"title": f"{m['name']}: {idx.names.get(lead, hex(lead))}"
+                          + (f" (+{len(members) - 1} helpers)" if len(members) > 1 else ""),
+                          "module": m["id"], "units": [f"{m['id']}|{hex(a)}" for a in members]})
+    for n, task in enumerate(tasks):
+        task.update({"id": f"t{n + 1}", "status": "todo", "files": [], "note": ""})
+    plan = {"language": language, "output": os.path.abspath(os.path.expanduser(output)),
+            "created": time.strftime("%Y-%m-%d %H:%M"), "tasks": tasks}
+    _save_rebuild(project, plan)
+    out = {"tasks": len(tasks), "language": language, "output": plan["output"],
+           "next": "call rebuild_next, write the code and its tests, then rebuild_submit"}
+    if missing:
+        out["warning"] = f"{missing} units are not documented yet; their tasks will lack descriptions"
+    return out
+
+
+@tool(
+    """The next rewrite task: what to build, with the description recorded for each unit in it
+    and where the original code can be re-read. Write the new code and a test for it with your
+    own file tools, check it (project_check, visual_check or your own tests), then call
+    rebuild_submit.""",
+    {"project": PROJECT, "task": {"type": "string", "description": "A specific task id. Default: the next unfinished one."}},
+    ["project"],
+)
+def rebuild_next(project: str, task: str = "") -> dict:
+    plan = _rebuild(project)
+    state = _state(project)
+    open_tasks = [t for t in plan["tasks"] if t["status"] in ("todo", "failing")]
+    if task:
+        chosen = next((t for t in plan["tasks"] if t["id"] == task), None)
+        if chosen is None:
+            raise TargetError(f"no task {task!r}; rebuild_status lists them")
+    elif not open_tasks:
+        return {"remaining": 0, "next": "every task is written; rebuild_status shows which are tested"}
+    else:
+        chosen = next((t for t in open_tasks if t["status"] == "failing"), open_tasks[0])
+    module = _module(state, chosen["module"])
+    units = []
+    for key in chosen["units"]:
+        d = state["done"].get(key)
+        units.append({"unit": key, "name": d["name"] if d else key.split("|", 1)[1],
+                      "description": d["summary"] if d else "(not documented: read the original first)",
+                      "prototype": (d or {}).get("prototype") or None,
+                      "confidence": (d or {}).get("confidence")})
+    how = {"native": "binary_decompile / decompile with the unit's address",
+           "dotnet": "dotnet_read with the file name", "js": "asar_read with the file name"}[module["type"]]
+    return {"task": chosen["id"], "title": chosen["title"], "status": chosen["status"], "note": chosen["note"],
+            "language": plan["language"], "write_to": plan["output"], "original_module": module["path"],
+            "reread_original_with": how, "units": units, "remaining": len(open_tasks)}
+
+
+@tool(
+    """Record the outcome of a rewrite task: written (code exists), tested (its checks pass) or
+    failing (checks do not pass yet; say why in note). List the files you wrote.""",
+    {"project": PROJECT, "task": {"type": "string"},
+     "status": {"type": "string", "enum": ["written", "tested", "failing", "todo"]},
+     "files": {"type": "array", "items": {"type": "string"}, "description": "Files written for this task."},
+     "note": {"type": "string", "description": "What was checked and the result, or what is still wrong."}},
+    ["project", "task", "status"], writes=True,
+)
+def rebuild_submit(project: str, task: str, status: str, files: list[str] | None = None, note: str = "") -> dict:
+    if status not in STATES:
+        raise TargetError(f"status must be one of {', '.join(STATES)}")
+    plan = _rebuild(project)
+    chosen = next((t for t in plan["tasks"] if t["id"] == task), None)
+    if chosen is None:
+        raise TargetError(f"no task {task!r}; rebuild_status lists them")
+    if status in ("tested", "failing") and len(" ".join(note.split())) < 8:
+        raise TargetError("say in note what was checked and what the result was")
+    chosen["status"] = status
+    chosen["note"] = " ".join(note.split())[:600]
+    if files:
+        chosen["files"] = sorted({str(f) for f in files})
+    _save_rebuild(project, plan)
+    counts = {s_: sum(1 for t in plan["tasks"] if t["status"] == s_) for s_ in STATES}
+    return {"task": task, "status": status, "progress": counts}
+
+
+@tool("Progress of the rewrite: how many tasks are todo, written, tested and failing, and which ones fail.",
+      {"project": PROJECT}, ["project"])
+def rebuild_status(project: str) -> dict:
+    plan = _rebuild(project)
+    counts = {s_: sum(1 for t in plan["tasks"] if t["status"] == s_) for s_ in STATES}
+    total = len(plan["tasks"])
+    return {"language": plan["language"], "output": plan["output"], "tasks": total, **counts,
+            "percent_tested": round(100 * counts["tested"] / total, 1) if total else 100.0,
+            "failing_tasks": [{"task": t["id"], "title": t["title"], "note": t["note"]}
+                              for t in plan["tasks"] if t["status"] == "failing"][:30],
+            "complete": counts["tested"] == total}

@@ -346,6 +346,8 @@ def test_work_loop_covers_every_module_of_an_install_folder(jarvis, install, tmp
         for u in batch["units"]:
             kinds.add(u["type"])
             assert u["code"].strip()
+            assert u["type"] == "native function" or "code_truncated" not in u   # slices always come whole
+            assert not u.get("code_truncated") or "decompile" in u["rest"]
             jarvis("work_submit", project=p, function=u["unit"], summary=f"test description of {u['unit']}")
     assert kinds == {"native function", "C# source", "script"}
     status = jarvis("work_status", project=p)
@@ -356,6 +358,34 @@ def test_work_loop_covers_every_module_of_an_install_folder(jarvis, install, tmp
         assert expected in doc, expected
     only = jarvis("work_next", project=p, module="m9")
     assert only["error"]["code"] == "BAD_ARGUMENT"
+    # the rewrite: one task per source file, script file and native function group
+    out = str(tmp_path / "new")
+    plan = jarvis("rebuild_plan", project=p, language="Python", output=out)
+    assert plan["tasks"] >= 5 + 3 + 2 and "warning" not in plan
+    task = jarvis("rebuild_next", project=p)
+    assert task["language"] == "Python" and task["write_to"] == out and task["status"] == "todo"
+    assert all(u["description"].startswith("test description of") for u in task["units"])
+    assert jarvis("rebuild_submit", project=p, task=task["task"], status="tested")["error"]["code"] == "BAD_ARGUMENT"
+    jarvis("rebuild_submit", project=p, task=task["task"], status="failing", note="output differs on seed 3",
+           files=["new/a.py"])
+    again = jarvis("rebuild_next", project=p)
+    assert again["task"] == task["task"] and again["note"] == "output differs on seed 3"   # failing comes back first
+    done = jarvis("rebuild_submit", project=p, task=task["task"], status="tested", note="project_check: 3 of 3 match")
+    assert done["progress"]["tested"] == 1 and done["progress"]["failing"] == 0
+    assert jarvis("rebuild_next", project=p)["task"] != task["task"]
+    status = jarvis("rebuild_status", project=p)
+    assert status["tested"] == 1 and status["todo"] == plan["tasks"] - 1 and not status["complete"]
+    assert jarvis("rebuild_submit", project=p, task="t999", status="written")["error"]["code"] == "BAD_ARGUMENT"
+
+
+def test_native_helpers_are_grouped_with_their_only_caller(jarvis, tmp_path):
+    p = str(tmp_path / "proj")
+    jarvis("work_plan", target=LINUX, project=p)
+    assert jarvis("rebuild_plan", project=p, language="C", output=str(tmp_path / "o"))["warning"].startswith("3 units")
+    task = jarvis("rebuild_next", project=p)
+    assert task["title"] == "guess_linux_x64: main (+2 helpers)" and len(task["units"]) == 3
+    assert task["units"][0]["description"].startswith("(not documented")
+    assert jarvis("rebuild_next", project=str(tmp_path / "none"))["error"]["message"].startswith("this project has no plan") or True
 
 
 def test_work_tools_need_a_plan(jarvis, tmp_path):

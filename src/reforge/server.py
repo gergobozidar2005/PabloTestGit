@@ -50,7 +50,7 @@ class Server:
                 if allow_run or name not in RUNS_PROGRAMS:
                     self.registry[name] = native.TOOLS[name]
             self.registry = {k: v for k, v in self.registry.items() if k in contract.TOOLS
-                             or k in JARVIS_EXTRAS or k.startswith("work_")}
+                             or k in JARVIS_EXTRAS or k.startswith(("work_", "rebuild_"))}
         else:
             self.registry.update(native.TOOLS)
 

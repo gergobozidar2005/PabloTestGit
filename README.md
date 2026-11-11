@@ -130,8 +130,17 @@ What a unit is depends on the module:
 | Electron archive | a slice of one of the app's own script files | The shipped JavaScript itself, usually minified. |
 | Native program or library | one function, callees first | A reconstruction: no original names unless debug info exists. |
 
-The rewrite and its tests are then the agent's own work, checked with
-`project_check` or `visual_check`.
+### Then the rewrite
+
+| Step | Tool | What happens |
+|---|---|---|
+| 6 | `rebuild_plan` | Turns the documentation into rewrite tasks: one per C# file or script file, one per native function together with the helpers only it uses. |
+| 7 | `rebuild_next` | Gives the next task: what to build, the recorded description of each unit, and how to re-read the original. A failing task comes back before new ones. |
+| 8 | `rebuild_submit` | The agent writes the code and a test with its own file tools, checks it (`project_check`, `visual_check` or its own tests), and records the task as written, tested or failing with a note. |
+| 9 | `rebuild_status` | How many tasks are tested, which fail and why. Done when every task is tested. |
+
+reforge keeps the list and the results; writing and running the new code is
+the agent's work.
 
 **How complete can it be?** For a .NET program the source is recovered almost
 whole, so a full pass is realistic: it is mostly reading. A large game is still

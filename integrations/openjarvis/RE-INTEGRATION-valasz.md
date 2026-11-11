@@ -52,7 +52,9 @@ python -m reforge mcp --profile jarvis --home workspace/re/.reforge
   nagy része) .NET vagy Electron: ezeknél a `decompile` és társai csak az indító csonkot látják,
   a logikát a `dotnet_*` és `asar_*` eszközök adják. A `program_info` ezt a `managed` mezőben jelzi.
 - Plusz munkafolyamat-eszközök a teljes program végigdolgozásához: `work_plan`, `work_next`,
-  `work_submit`, `work_status`, `work_report`.
+  `work_submit`, `work_status`, `work_report`; az újraírás követéséhez: `rebuild_plan`,
+  `rebuild_next`, `rebuild_submit`, `rebuild_status`. Ezek a projektmappába írnak (terv, állapot,
+  dokumentáció), ezért írónak vannak jelölve.
 
 ## Ami a Jarvis oldalán marad
 
