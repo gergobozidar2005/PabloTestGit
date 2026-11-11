@@ -9,7 +9,7 @@ import struct
 from collections import Counter
 from typing import Any
 
-from .binary import TargetError, entropy
+from .binary import TargetError, clean_path, entropy
 
 # (label, glob patterns that must ALL match some path, what to do next)
 ENGINES: list[tuple[str, list[str], str]] = [
@@ -132,7 +132,7 @@ MAX_WALK = 50000
 
 def scan(folder: str) -> dict[str, Any]:
     """Inventory a program folder and say which engine or runtime it uses."""
-    root = os.path.abspath(os.path.expanduser(folder))
+    root = clean_path(folder)
     if os.path.isfile(root):
         root = os.path.dirname(root)
     if not os.path.isdir(root):
@@ -270,7 +270,7 @@ def _length(kind: str, data: bytes, at: int) -> int | None:
 def carve(path: str, extract_to: str | None = None, kinds: list[str] | None = None,
           limit: int = 200) -> dict[str, Any]:
     """Find files embedded inside ``path``; optionally write out the ones with a known size."""
-    full = os.path.abspath(os.path.expanduser(path))
+    full = clean_path(path)
     if not os.path.isfile(full):
         raise TargetError(f"not a file: {full}")
     if os.path.getsize(full) > 2 * 1024**3:
@@ -296,7 +296,7 @@ def carve(path: str, extract_to: str | None = None, kinds: list[str] | None = No
     hits.sort(key=lambda h: int(h["offset"], 16))
     written = []
     if extract_to:
-        out_dir = os.path.abspath(os.path.expanduser(extract_to))
+        out_dir = clean_path(extract_to)
         os.makedirs(out_dir, exist_ok=True)
         for h in hits:
             if h["size"]:
@@ -314,6 +314,6 @@ def carve(path: str, extract_to: str | None = None, kinds: list[str] | None = No
         "found": dict(counts),
         "items": hits,
         "items_truncated": sum(counts.values()) > len(hits),
-        "extracted_to": os.path.abspath(os.path.expanduser(extract_to)) if extract_to else None,
+        "extracted_to": clean_path(extract_to) if extract_to else None,
         "extracted": written,
     }

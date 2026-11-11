@@ -443,3 +443,96 @@ def test_classes_and_debug_info_in_the_jarvis_profile(jarvis):
     fn = jarvis("get_function", name="Timer::tick")
     assert fn["source_file"] == "msvc_x86_64-windows-msvc.obj"
     assert jarvis("load_program", path=LINUX)["debug_info"] is None
+
+
+# -- found by running on real programs ----------------------------------------
+
+
+def test_code_payloads_are_sized_by_their_encoded_bytes():
+    from reforge import limits
+
+    nasty = 'x\t"é漢\\' * 3000                      # tabs, quotes and non-ASCII cost 2-6 bytes each
+    pieces = limits.slices(nasty)
+    assert "".join(pieces) == nasty
+    assert all(limits.encoded(p) + 2 <= limits.SLICE_BYTES for p in pieces) and len(pieces) > 5
+    source = "\n".join(f'line {i} "q"\tend' for i in range(2000))
+    parts = limits.slices(source)
+    assert "\n".join(parts) == source and all(len(p.split("\n")) <= 250 for p in parts)
+    assert limits.fit_lines(["ab", "cd", "ef"], 9) == ["ab", "cd"]
+    assert limits.encoded(limits.fit_lines(["á" * 5000], 600)[0]) <= 600   # one over-long line is cut
+    assert limits.cut("abc", 100) == "abc"
+
+
+def test_embedded_assemblies_single_file_programs_and_loose_scripts_are_studied(jarvis, tmp_path):
+    """The shapes real .NET programs come in: libraries packed inside the exe, or everything in one file."""
+    import shutil
+
+    from reforge import dotnet, inventory
+
+    root = tmp_path / "Quest"
+    (root / "Content" / "node_modules" / "dep").mkdir(parents=True)
+    shutil.copy(os.path.join(FIX, "MiniQuest.exe"), root / "MiniQuest.exe")
+    shutil.copy(os.path.join(FIX, "MiniGame_singlefile.exe"), root / "Launcher.exe")
+    (root / "Content" / "init.lua").write_text('function on_start()\n  print("hello")\nend\n')
+    (root / "Content" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1;\n")
+    assert dotnet.is_single_file_bundle(str(root / "Launcher.exe"))
+    assert not dotnet.is_single_file_bundle(str(root / "MiniQuest.exe")) and not dotnet.is_single_file_bundle(WINDOWS)
+    inv = inventory.build(str(root))
+    kinds = {m["path"]: (m["type"], m["own"]) for m in inv["modules"]}
+    assert kinds == {"MiniQuest.exe": ("dotnet", True), "Launcher.exe": ("bundle", True)}
+    assert inv["scripts"] == ["Content/init.lua"]                       # bundled third-party folders are left out
+    assert inventory.version_info(str(root / "MiniQuest.exe")) == {
+        "company": "Mini Studio", "product": "MiniQuest", "description": "MiniQuest"}
+    if dotnet.find_ilspy() is None:
+        pytest.skip("needs ilspycmd")
+    p = str(tmp_path / "proj")
+    plan = jarvis("work_plan", target=str(root), project=p)
+    mods = {m["file"]: (m["type"], m["units"]) for m in plan["modules"]}
+    assert mods == {"MiniQuest.exe": ("dotnet", 2),
+                    "MiniQuest.exe > MiniQuest.Libraries.ReLib.ReLib.dll": ("dotnet", 1),
+                    "Launcher.exe > MiniGame.dll": ("dotnet", 5),
+                    "loose script files": ("scripts", 1)}
+    seen = {}
+    for _ in range(20):
+        batch = jarvis("work_next", project=p, count=8)
+        if not batch["units"]:
+            break
+        for u in batch["units"]:
+            seen[u["unit"].split("|", 1)[1]] = u["code"]
+            jarvis("work_submit", project=p, function=u["unit"], summary="described in the test run")
+    assert "seed * 1103515245 + 12345" in seen["ReLib/Dice.cs#0"]          # the embedded library's code
+    assert "Dice.Roll(seed, 6) * 10" in seen["MiniQuest/Hero.cs#0"]
+    assert seen["Content/init.lua#0"].startswith("function on_start()")
+    assert jarvis("work_status", project=p)["complete"]
+    doc = open(jarvis("work_report", project=p)["file"], encoding="utf-8").read()
+    assert "## MiniQuest.exe > MiniQuest.Libraries.ReLib.ReLib.dll (dotnet)" in doc and "## loose script files (scripts)" in doc
+    task = jarvis("rebuild_plan", project=p, language="C#", output=str(tmp_path / "new"))
+    assert task["tasks"] == 9
+
+
+def test_quoted_paths_are_accepted(jarvis):
+    assert jarvis("load_program", path=f'  "{LINUX}" ')["format"] == "ELF"
+    assert jarvis("folder_inventory", folder=f"'{FIX}'", pattern="guess.c")["files"][0]["path"] == "guess.c"
+
+
+def test_tail_calls_and_function_tables_count_in_the_call_graph():
+    from reforge import disasm
+    from reforge.binary import load
+
+    t = load(os.path.join(FIX, "shapes_linux_x64"))
+    idx = disasm.build_index(t)
+    callers, callees = disasm.call_graph(t)
+    by = {n: a for a, n in idx.names.items()}
+    reached = set()
+    todo = [by["main"]]
+    while todo:
+        a = todo.pop()
+        if a not in reached:
+            reached.add(a)
+            todo.extend(callees.get(a, ()))
+    # main never calls Boss::roar directly; it is reached through the class's table of methods
+    assert by["game::Boss::vf4"] in reached and by["game::Player::vf3"] in reached
+    assert disasm.program_root(t) == by["main"]
+    ranges = t.function_ranges()
+    assert ranges and all(lo < hi for lo, hi in ranges)
+    assert not any(lo < g < hi for g in idx.guessed for lo, hi in ranges)   # no guessed start inside a known function

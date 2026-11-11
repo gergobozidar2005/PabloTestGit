@@ -42,7 +42,7 @@ class Target:
     """A parsed executable with a uniform view over the three formats."""
 
     def __init__(self, path: str) -> None:
-        self.path = os.path.abspath(os.path.expanduser(path))
+        self.path = clean_path(path)
         if not os.path.isfile(self.path):
             raise TargetError(f"not a file: {self.path}")
         if os.path.getsize(self.path) > MAX_FILE_BYTES:
@@ -448,9 +448,25 @@ def entropy(data: bytes) -> float:
 _CACHE: dict[tuple[str, float, int], Target] = {}
 
 
+def clean_path(path: str) -> str:
+    """An absolute path from what a person or a model typed: quotes and stray spaces removed."""
+    text = str(path).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    return os.path.abspath(os.path.expanduser(text))
+
+
+def long_path(path: str) -> str:
+    """On Windows, the form of ``path`` that is not limited to 260 characters."""
+    if os.name == "nt" and not path.startswith("\\\\?\\"):
+        full = os.path.abspath(path)
+        return ("\\\\?\\UNC\\" + full[2:]) if full.startswith("\\\\") else "\\\\?\\" + full
+    return path
+
+
 def load(path: str) -> Target:
     """Parse ``path`` once and reuse the result until the file changes."""
-    full = os.path.abspath(os.path.expanduser(path))
+    full = clean_path(path)
     try:
         st = os.stat(full)
     except OSError as exc:

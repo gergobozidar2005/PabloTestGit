@@ -11,7 +11,7 @@ import sys
 import time
 from typing import Any
 
-from .binary import TargetError
+from .binary import TargetError, clean_path
 
 
 def _pil():
@@ -32,6 +32,11 @@ def _window_box(title: str) -> tuple[int, int, int, int]:
         from ctypes import wintypes
 
         user32 = ctypes.windll.user32
+        # declare the handle parameters: without this ctypes passes 32-bit integers
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(2)  # real pixels, not scaled ones
         except Exception:
@@ -144,7 +149,7 @@ def capture(out: str, window: str = "", command: str | list[str] = "", delay: fl
 
     from .project import _argv
 
-    path = os.path.abspath(os.path.expanduser(out))
+    path = clean_path(out)
     if not path.lower().endswith(".png"):
         path += ".png"
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -189,7 +194,7 @@ def compare(original: str, rebuild: str, out: str = "", tolerance: int = 24, gri
 
     imgs = []
     for label, p in (("original", original), ("rebuild", rebuild)):
-        full = os.path.abspath(os.path.expanduser(p))
+        full = clean_path(p)
         try:
             imgs.append(Image.open(full).convert("RGB"))
         except (OSError, ValueError) as exc:
@@ -241,7 +246,7 @@ def compare(original: str, rebuild: str, out: str = "", tolerance: int = 24, gri
         "worst_regions": cells[:8],
     })
     if out:
-        path = os.path.abspath(os.path.expanduser(out))
+        path = clean_path(out)
         if not path.lower().endswith(".png"):
             path += ".png"
         os.makedirs(os.path.dirname(path), exist_ok=True)

@@ -17,7 +17,7 @@ from typing import Any
 import lief
 
 from . import asar, assets, dotnet
-from .binary import TargetError, entropy
+from .binary import TargetError, clean_path, entropy
 
 SKIP_DIRS = {".git", "__pycache__"}
 # folders of bundled third-party source: listed in the inventory, not queued for study
@@ -344,7 +344,7 @@ def ownership(root: str, modules: list[dict[str, Any]]) -> None:
 
 
 def build(folder: str) -> dict[str, Any]:
-    root = os.path.abspath(os.path.expanduser(folder))
+    root = clean_path(folder)
     if os.path.isfile(root):
         root = os.path.dirname(root)
     if not os.path.isdir(root):

@@ -235,7 +235,7 @@ def _ghidra(t: Target, starts: list[int], headless: str) -> dict[int, str]:
            "-scriptPath", GHIDRA_SCRIPT_DIR, "-postScript", "ReforgeDecompile.java",
            out.name, hex(t.imagebase), *(hex(s) for s in starts)]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=1800)
         with open(out.name, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     finally:

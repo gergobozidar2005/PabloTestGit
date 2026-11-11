@@ -26,12 +26,14 @@ run programs, and only the commands you give them: `project_check`,
 
 Python 3.10 or newer.
 
-Windows (PowerShell):
+Windows: clone the repository, then double-click `install.cmd` (or run it in a
+terminal). It starts `install.ps1` in a way that works even where Windows
+blocks PowerShell scripts by default.
 
 ```powershell
 git clone https://github.com/gergobozidar2005/PabloTestGit reforge
 cd reforge
-.\install.ps1
+.\install.cmd
 ```
 
 Linux or macOS:
@@ -116,19 +118,30 @@ Point `work_plan` at an install folder. It works through everything in it:
 
 | Step | Tool | What happens |
 |---|---|---|
-| 1 | `work_plan` | Lists **every file** (where it is, size, what it is from its content, what archives hold) in `inventory.md` and `inventory.json`. Finds the code modules: native programs and libraries, .NET assemblies, Electron archives. Leaves out framework and well-known library files. Builds a queue of units for each module. |
+| 1 | `work_plan` | Lists **every file** (where it is, size, what it is from its content, what archives hold) in `inventory.md` and `inventory.json`, with a table of the data formats found. Decides which code files are the program's own and which are runtime or third-party libraries, and says why. Builds a queue of units for each of the program's own modules. |
 | 2 | `work_next` | Hands out the next few undocumented units with their code. |
 | 3 | `work_submit` | The agent returns a description for each (plus a name and prototype for native functions). |
 | 4 | `work_status` | Progress per module and overall. Steps 2-3 repeat until nothing is left; the loop can stop and resume in any session. |
 | 5 | `work_report` | Writes `documentation.md`: per module, what every function, class file and script does, with call trees and open points. The rewrite is built from this. |
 
-What a unit is depends on the module:
+What gets studied, and how good the result is:
 
-| Module | Unit | Quality of what comes back |
+| Module | Unit | What comes back |
 |---|---|---|
-| .NET assembly | a slice (up to 250 lines) of one decompiled C# file | Close to the original source: names, classes and structure survive. Needs ILSpy. |
+| .NET assembly | a slice (up to 250 lines) of one decompiled C# file | Close to the original source: names, classes and structure survive, and with a `.pdb` next to the file the names of local variables too. Needs ILSpy. |
+| Assemblies inside another | same | Libraries a program keeps as resources inside its main assembly, and the assemblies packed into a single-file .NET program, are unpacked and studied as modules of their own. |
 | Electron archive | a slice of one of the app's own script files | The shipped JavaScript itself, usually minified. |
+| Loose script files | a slice of one file | Lua, JavaScript, Python and other scripts lying in the folder, outside bundled third-party folders such as `node_modules`. |
 | Native program or library | one function, callees first | A reconstruction: no original names unless debug info exists. |
+
+**Whose code is a file?** A real install is mostly not the program's own code:
+the .NET runtime, the C/C++ runtime, SDL, OpenAL and so on. The inventory
+decides from, in order: .NET's own dependency manifests (`*.deps.json`), engine
+conventions (`Assembly-CSharp.dll`), a table of well-known runtime and library
+file names, the company and product a file declares compared with the main
+program's, and the functions a DLL exports. Runtime and library files are
+listed, grouped by what they are, and not queued. `include_libraries` queues
+them anyway; passing one file as the target studies just that file.
 
 ### Then the rewrite
 
@@ -150,6 +163,23 @@ code the pass is far more expensive and the result is an interpretation;
 (`project_brief`) covers one feature at a time. What no pass recovers: comments,
 the original names in native code, art and sound (those are the game's own
 files, not yours to copy), and anything a packer or protection hides.
+
+### Tried on real programs
+
+The whole loop was run on four open-source programs as shipped for Windows
+(analysed on Linux; nothing was executed):
+
+| Program | Kind | Result |
+|---|---|---|
+| OpenRA (2,550 files, 129 MB) | .NET game | Plan in 31 s. Its 10 own assemblies chosen out of 260 code files; 222 runtime files and 16 third-party packages set aside. 3,203 units (about 200,000 lines of C# and 204 Lua scripts) handed out and documented end to end. |
+| DevilutionX | native C++ (MinGW, x64) | 8,099 functions with exact boundaries from the unwind table; the game's `main` found behind SDL's; 2,983 functions (64% of the code) queued as the game's own. |
+| Chocolate Doom | native C (MinGW, x86) | `main` found; 771 + 221 functions queued for the game and its setup tool; 18 third-party DLLs set aside. |
+| LOVE | native C++ (Visual C++, x64) | The engine DLL has no `main`; entered through its exports and its own `love::` classes; FreeType, Box2D, glslang, Lua recognised inside it. |
+
+These runs found and fixed several faults (see the commit history). They are
+not a guarantee for your target: every program is laid out differently.
+
+
 
 ## The loop
 
@@ -220,7 +250,13 @@ native tools then see only its small start-up stub.
 - `dotnet_read` returns decompiled C#. It needs ILSpy's command-line tool:
   install the [.NET SDK](https://dotnet.microsoft.com/download), then run
   `dotnet tool install -g ilspycmd`. The first read decompiles the whole
-  assembly once into `~/.reforge/dotnet/`; a large game takes a few minutes.
+  assembly once into `~/.reforge/dotnet/`; a large game takes a minute or two.
+- A `.pdb` next to the assembly is used automatically and brings back the
+  original names of local variables.
+- ILSpy is run without its update check, so decompiling makes no network
+  connection.
+- A program that carries its own libraries as resources inside the main
+  assembly, or is published as a single file, is unpacked by `work_plan`.
 
 Programs that were obfuscated, or compiled ahead of time to native code (Unity
 IL2CPP, .NET Native AOT), do not decompile this way.
@@ -254,14 +290,25 @@ frames differ.
 
 ## Program code, libraries and classes
 
+- **Function boundaries.** Where a program records its functions (the unwind
+  table of 64-bit Windows programs, `.eh_frame` and sized symbols on Linux),
+  those exact extents are used. Elsewhere, starts are inferred: call targets,
+  addresses taken as pointers, and code after padding that begins the way
+  functions begin and is not the target of a nearby jump.
 - **Own code or library.** `binary_overview` and the `kind` filter of
   `binary_functions` label each function as program, library, runtime or
-  unknown, from four kinds of evidence: its name, the text it uses (zlib, Lua,
-  SDL and other libraries leave recognisable strings), what calls it, and where
-  it sits relative to `main`. This is heuristic. It does not compare code
-  against a signature database, so in a statically linked program some library
-  functions near `main` are still labelled program, and code far from `main`
-  is left as unknown.
+  unknown, with the evidence: its name, text only a library contains, the
+  namespace of the C++ class it belongs to, debug information, what calls it,
+  whether it sits between functions of one library, and whether `main` reaches
+  it. Reaching counts direct calls, tail calls, callbacks whose address is
+  taken, and tables of function pointers such as C++ vtables. Text that names
+  a library the program loads from a DLL is not counted against the program.
+  This is heuristic: it does not compare code against a signature database, so
+  an unrecognised library function that the program calls is labelled program.
+- **Where the program starts.** `main` is found from the symbol table, from the
+  Linux entry stub, or by recognising the C runtime's start-up code on Windows.
+  In SDL programs the program's own `main` is the function SDL's `main` hands
+  over to. A library has no `main`; its exported functions are its entry points.
 - **C++ classes.** `binary_classes` reads class names, inheritance and
   virtual-method tables from the type information that C++ compilers emit by
   default, in both the GCC/Clang/MinGW layout and the Visual C++ layout.
@@ -299,14 +346,22 @@ example config uses OpenJarvis' `include_tools` to load only the ones you name.
   sessions are instant.
 - Packed or encrypted executables must be unpacked first; `binary_triage` says
   when that is the case.
-- Function boundaries in stripped programs are inferred and can be wrong.
+- Function boundaries are exact where the program records them and inferred
+  elsewhere (32-bit Windows programs above all), where they can be wrong.
+- Nothing here has been run on Windows itself. The Windows-specific parts
+  (installer, window capture, tracing, long paths) were written and reviewed,
+  not executed.
 - 32-bit ARM, MIPS and other CPUs get triage and strings only.
 - `project_check` compares standard output and exit codes, which suits
   command-line programs. `visual_check` compares still screenshots. Neither
   can judge how a game plays; that still needs you.
 - On Windows programs without debug symbols, `main` is found by recognising the
-  C runtime's start-up code. When that fails nothing is named `main`, and
-  `project_brief` chooses functions by the strings they use instead.
+  C runtime's start-up code (checked on MinGW builds and one Visual C++ build).
+  When that fails nothing is named `main`; `project_brief` then chooses
+  functions by the strings they use, and `work_plan` queues everything not
+  recognised as library code.
+- Kernel drivers (`.sys`) are listed in the inventory and can be opened like
+  any native file, but nothing here is aimed at driver code.
 - Class recovery gives names, inheritance and virtual methods, not the fields
   of each class; decompiled code still shows field access as pointer offsets.
   The 32-bit Visual C++ layout and macOS programs are not covered.

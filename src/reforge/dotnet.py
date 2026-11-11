@@ -15,7 +15,7 @@ import subprocess
 from typing import Any
 
 from . import store
-from .binary import TargetError
+from .binary import TargetError, clean_path, long_path
 
 FRAMEWORK = re.compile(
     r"^(System|Microsoft|mscorlib|netstandard|WindowsBase|Presentation|Newtonsoft|NLog|log4net|"
@@ -52,7 +52,7 @@ def is_framework(path: str) -> bool:
 
 
 def _need_managed(path: str) -> str:
-    full = os.path.abspath(os.path.expanduser(path))
+    full = clean_path(path)
     if not os.path.isfile(full):
         raise TargetError(f"cannot open {full}: not a file")
     if not is_managed(full):
@@ -123,7 +123,9 @@ def sources(path: str) -> str:
     # debug symbols next to the assembly give back the original names of local variables
     pdb = os.path.splitext(full)[0] + ".pdb"
     has_pdb = os.path.isfile(pdb)
-    out = store.home("dotnet", f"{os.path.splitext(os.path.basename(full))[0]}-{digest}" + ("-pdb" if has_pdb else ""))
+    # a short folder name: Windows limits whole paths to 260 characters unless told otherwise
+    out = store.home("dotnet", f"{os.path.splitext(os.path.basename(full))[0][:24]}-{digest[:10]}"
+                     + ("-pdb" if has_pdb else ""))
     marker = os.path.join(out, ".done")
     if os.path.exists(marker):
         return out
@@ -132,10 +134,10 @@ def sources(path: str) -> str:
     base = [tool, "--disable-updatecheck", "-r", os.path.dirname(full), "-p", "-o", out]
     proc = None
     for extra in ((["-usepdb"] if has_pdb else []) + ["--nested-directories"], ["--nested-directories"], []):
-        proc = subprocess.run([*base, *extra, full], capture_output=True, text=True, timeout=3600, env=env)
-        if any(n.endswith(".cs") for _b, _d, names in os.walk(out) for n in names):
+        proc = subprocess.run([*base, *extra, full], capture_output=True, encoding="utf-8", errors="replace", timeout=3600, env=env)
+        if any(n.endswith(".cs") for _b, _d, names in os.walk(long_path(out)) for n in names):
             break
-    if not any(n.endswith(".cs") for _b, _d, names in os.walk(out) for n in names):
+    if not any(n.endswith(".cs") for _b, _d, names in os.walk(long_path(out)) for n in names):
         raise TargetError(f"ILSpy produced no source for {os.path.basename(full)}: {(proc.stderr or proc.stdout)[-300:]}")
     open(marker, "w").close()
     return out
@@ -143,7 +145,7 @@ def sources(path: str) -> str:
 
 def embedded_assemblies(path: str) -> list[str]:
     """.NET assemblies stored inside this one as resources (how some games ship their libraries)."""
-    root = sources(path)
+    root = long_path(sources(path))
     found = []
     for base, _dirs, names in os.walk(root):
         for n in sorted(names):
@@ -173,18 +175,18 @@ def is_single_file_bundle(path: str) -> bool:
 
 def unbundle(path: str) -> list[str]:
     """Unpack a single-file .NET program; returns the assemblies that were inside."""
-    full = os.path.abspath(os.path.expanduser(path))
+    full = clean_path(path)
     tool = find_ilspy()
     if tool is None:
         raise TargetError("unpacking a single-file .NET program needs ILSpy: dotnet tool install -g ilspycmd")
     with open(full, "rb") as fh:
         digest = hashlib.sha256(fh.read()).hexdigest()[:16]
-    out = store.home("dotnet", f"{os.path.splitext(os.path.basename(full))[0]}-{digest}-bundle")
+    out = store.home("dotnet", f"{os.path.splitext(os.path.basename(full))[0][:24]}-{digest[:10]}-bundle")
     marker = os.path.join(out, ".done")
     if not os.path.exists(marker):
         env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1")
         proc = subprocess.run([tool, "--disable-updatecheck", "-d", "-o", out, full], capture_output=True,
-                              text=True, timeout=3600, env=env)
+                              encoding="utf-8", errors="replace", timeout=3600, env=env)
         if not any(n.lower().endswith(".dll") for n in os.listdir(out)):
             raise TargetError(f"could not unpack {os.path.basename(full)}: {(proc.stderr or proc.stdout)[-300:]}")
         open(marker, "w").close()
@@ -194,7 +196,7 @@ def unbundle(path: str) -> list[str]:
 
 def source_files(path: str) -> list[tuple[str, int]]:
     """(relative path, line count) of every decompiled source file, excluding build boilerplate."""
-    root = sources(path)
+    root = long_path(sources(path))
     out = []
     for base, dirs, names in os.walk(root):
         dirs[:] = [d for d in dirs if d not in ("Properties", "obj", "bin")]
@@ -209,7 +211,7 @@ def source_files(path: str) -> list[tuple[str, int]]:
 
 def read_source(path: str, name: str, offset: int = 0, max_lines: int = 300) -> dict[str, Any]:
     """One decompiled file or type, paged. ``name`` is a file path from the listing or a type name."""
-    root = sources(path)
+    root = long_path(sources(path))
     files = [f for f, _ in source_files(path)]
     wanted = name.replace("\\", "/").strip()
     hit = next((f for f in files if f == wanted), None)
@@ -222,7 +224,7 @@ def read_source(path: str, name: str, offset: int = 0, max_lines: int = 300) -> 
         near = [f for f in files if wanted.split(".")[-1].lower() in f.lower()][:8]
         raise TargetError(f"no decompiled type or file matches {name!r}."
                           + (f" Similar: {', '.join(near)}" if near else " Use dotnet_types to list them."))
-    with open(os.path.join(root, hit), encoding="utf-8", errors="replace") as fh:
+    with open(os.path.join(root, *hit.split("/")), encoding="utf-8", errors="replace") as fh:
         lines = fh.read().splitlines()
     first = max(0, int(offset))
     chunk = lines[first : first + max(1, min(int(max_lines), 800))]

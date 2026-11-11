@@ -27,7 +27,7 @@ import time
 from typing import Any
 
 from . import asar, classify, decompile, dotnet, inventory, limits, store
-from .binary import Target, TargetError, load
+from .binary import Target, TargetError, clean_path, load, long_path
 from .disasm import (
     build_index,
     disassemble,
@@ -57,7 +57,7 @@ PROJECT = {"type": "string", "description": "Project folder for this target, e.g
 
 
 def _dir(project: str) -> str:
-    path = os.path.abspath(os.path.expanduser(project))
+    path = clean_path(project)
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -125,7 +125,8 @@ def _unit_text(module: dict[str, Any], unit: str) -> str:
     """The code of a .NET or script unit ``<file>#<slice>``."""
     name, _, index = unit.rpartition("#")
     if module["type"] == "dotnet":
-        with open(os.path.join(dotnet.sources(module["path"]), name), encoding="utf-8", errors="replace") as fh:
+        with open(os.path.join(long_path(dotnet.sources(module["path"])), *name.split("/")),
+                  encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     elif module["type"] == "scripts":
         with open(os.path.join(module["path"], *name.split("/")), encoding="utf-8", errors="replace") as fh:
@@ -145,7 +146,8 @@ def _plan_module(path: str, kind: str, scope: str) -> tuple[list[str], dict[str,
         units = []
         files = dotnet.source_files(path)
         for name, _lines in files:
-            with open(os.path.join(dotnet.sources(path), name), encoding="utf-8", errors="replace") as fh:
+            with open(os.path.join(long_path(dotnet.sources(path)), *name.split("/")),
+                      encoding="utf-8", errors="replace") as fh:
                 units += [f"{name}#{k}" for k in range(len(_slices(fh.read())))]
         return units, {"source_files": len(files), "lines": sum(n for _f, n in files),
                        "sources": dotnet.sources(path)}
@@ -164,9 +166,9 @@ def _plan_module(path: str, kind: str, scope: str) -> tuple[list[str], dict[str,
     over = classify.overview(t)
     found = {"code": over["by_kind"], "libraries": over["libraries"]}
     if not wanted and scope == "program":
-        # a library has no main to anchor "the program's own code": take what is not known library code
+        # nothing could be anchored as the program's own code: take what is not known library code
         wanted = {a for a, c in classes.items() if c["kind"] == "unknown"}
-        found["note"] = "no main function (a library): queued everything not recognised as library or runtime"
+        found["note"] = "no main or exported entry point found: queued everything not recognised as library or runtime"
     return [hex(a) for a in _order(t, wanted)], found
 
 
@@ -198,7 +200,7 @@ def work_plan(target: str, project: str, scope: str = "program", include_librari
     if scope not in SCOPES:
         raise TargetError(f"scope must be one of {', '.join(SCOPES)}")
     out_dir = _dir(project)
-    full = os.path.abspath(os.path.expanduser(target))
+    full = clean_path(target)
     if not os.path.exists(full):
         raise TargetError(f"cannot open {full}: no such file or folder")
     inv = inventory.build(full)
@@ -654,7 +656,7 @@ def rebuild_plan(project: str, language: str, output: str) -> dict:
                           "module": m["id"], "units": [f"{m['id']}|{hex(a)}" for a in members]})
     for n, task in enumerate(tasks):
         task.update({"id": f"t{n + 1}", "status": "todo", "files": [], "note": ""})
-    plan = {"language": language, "output": os.path.abspath(os.path.expanduser(output)),
+    plan = {"language": language, "output": clean_path(output),
             "created": time.strftime("%Y-%m-%d %H:%M"), "tasks": tasks}
     _save_rebuild(project, plan)
     out = {"tasks": len(tasks), "language": language, "output": plan["output"],

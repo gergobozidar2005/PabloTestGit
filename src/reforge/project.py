@@ -17,12 +17,12 @@ import time
 from typing import Any
 
 from . import assets, decompile
-from .binary import Target, TargetError, load
+from .binary import Target, TargetError, clean_path, load
 from .disasm import build_index, function_bounds, function_summary
 
 
 def _project_dir(project: str) -> str:
-    path = os.path.abspath(os.path.expanduser(project))
+    path = clean_path(project)
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -56,7 +56,7 @@ def strings_by_function(t: Target) -> dict[int, list[tuple[int, str]]]:
 def study(target: str, project: str) -> dict[str, Any]:
     """Write ``dossier.md`` and ``study.json`` describing the original program."""
     out_dir = _project_dir(project)
-    full = os.path.abspath(os.path.expanduser(target))
+    full = clean_path(target)
     result: dict[str, Any] = {"target": full, "project": out_dir}
     md: list[str] = [f"# Dossier: {os.path.basename(full)}", ""]
     folder = full if os.path.isdir(full) else os.path.dirname(full)

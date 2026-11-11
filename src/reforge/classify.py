@@ -203,6 +203,12 @@ def classify(t: Target) -> dict[int, dict[str, str]]:
     if root is not None:
         out.pop(root, None)
         program.setdefault(root, "the program's main function")
+    else:
+        # a library has no main; what it exports is where its users enter it
+        exported = [a for a, _name in t.exports() if a in known and a not in out]
+        if 0 < len(exported) <= 400:
+            for a in exported:
+                program.setdefault(a, "exported: an entry point of this library")
     # debug information says which object or source file each function came from
     if root is not None and idx.debug.get(root):
         home_unit = idx.debug[root].get("file") or idx.debug[root].get("object")
@@ -256,13 +262,14 @@ def classify(t: Target) -> dict[int, dict[str, str]]:
     # 6. the program: what main reaches without passing through recognised library code
     for a, why in program.items():
         out[a] = {"kind": "program", "library": "", "evidence": why}
-    if root is not None:
+    if program:
         stop = {a for a, c in out.items() if c["kind"] in ("library", "runtime")}
+        via = "main" if root is not None else "an exported function or one of the program's own classes"
         for anchor in list(program):
             for a in reach(anchor, stop):
                 if a not in out:
                     out[a] = {"kind": "program", "library": "",
-                              "evidence": "reachable from main and not recognised as library code"}
+                              "evidence": f"reachable from {via} and not recognised as library code"}
     for a in starts:
         out.setdefault(a, {"kind": "unknown", "library": "",
                            "evidence": "not called from main by any direct call: a callback, a virtual "

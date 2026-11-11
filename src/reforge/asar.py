@@ -7,11 +7,11 @@ import os
 import struct
 from typing import Any
 
-from .binary import TargetError
+from .binary import TargetError, clean_path
 
 
 def _header(path: str) -> tuple[dict[str, Any], int]:
-    full = os.path.abspath(os.path.expanduser(path))
+    full = clean_path(path)
     try:
         with open(full, "rb") as fh:
             head = fh.read(16)
@@ -53,13 +53,13 @@ def read(path: str, name: str, limit: int = 4 * 1024 * 1024) -> bytes:
     if hit is None:
         raise TargetError(f"{name!r} is not in the archive; use asar_list to see what is")
     if hit["offset"] is None:
-        side = os.path.abspath(os.path.expanduser(path)) + ".unpacked"
+        side = clean_path(path) + ".unpacked"
         target = os.path.join(side, *hit["path"].split("/"))
         if not os.path.isfile(target):
             raise TargetError(f"{name!r} is stored outside the archive, in {side}, and is not there")
         with open(target, "rb") as fh:
             return fh.read(limit)
-    with open(os.path.abspath(os.path.expanduser(path)), "rb") as fh:
+    with open(clean_path(path), "rb") as fh:
         fh.seek(hit["offset"])
         return fh.read(min(hit["size"], limit))
 

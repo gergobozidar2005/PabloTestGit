@@ -62,3 +62,18 @@ python -m reforge mcp --profile jarvis --home workspace/re/.reforge
 - a bináris szövegében elhelyezett utasítások figyelmen kívül hagyása (9. pont, injekciós teszt);
 - a "nincs kitalált cím" teszt a Jarvis saját válaszaira;
 - a `notes.md` és a `renames.json` vezetése a munkamappában.
+
+## Kipróbálva valódi programokon
+
+A teljes kör (leltár, terv, minden egység kiadása és rögzítése, jelentés) lefutott négy nyílt
+forráskódú program Windowsra kiadott változatán, Linuxon elemezve, futtatás nélkül:
+
+| Program | Fajta | Eredmény |
+|---|---|---|
+| OpenRA (2550 fájl, 129 MB) | .NET játék | Terv 31 mp alatt; a 260 kódfájlból a 10 saját szerelvény kiválasztva; 3203 egység (kb. 200 000 sor C# és 204 Lua-szkript) végig kiadva és rögzítve. |
+| DevilutionX | natív C++ (x64) | 8099 függvény pontos határokkal; a játék saját `main`-je megtalálva; 2983 függvény sorban. |
+| Chocolate Doom | natív C (x86) | `main` megtalálva; 771 + 221 függvény sorban; 18 külső DLL félretéve. |
+| LOVE | natív C++ (Visual C++) | DLL `main` nélkül; az exportokon és a saját osztályain át bejárva. |
+
+Windowson magán semmi nem futott: a Windows-specifikus részek (telepítő, ablakrögzítés, követés,
+hosszú útvonalak) megírva és átnézve vannak, kipróbálva nincsenek.
