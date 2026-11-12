@@ -165,7 +165,11 @@ KNOWN_FILES: list[tuple[str, str]] = [
      "installer or helper"),
     (r"^(newtonsoft\.json|nlog|log4net|icsharpcode\..*|ionic\..*|sharpdx.*|opentk.*|naudio.*|protobuf-net|"
      r"google\.protobuf|grpc\..*|entityframework.*|automapper|serilog.*|restsharp|castle\..*|dotnetzip|mono\..*|"
-     r"steamworks\.net|0harmony|harmony|bepinex.*|monomod.*|sdl2-cs|taglibsharp|nvorbis|mp3sharp)\.dll$",
+     r"steamworks\.net|0harmony|harmony|bepinex.*|monomod.*|sdl2-cs|taglibsharp|nvorbis|mp3sharp|csvhelper|"
+     r"railsdk\.net|lz4|k4os\..*|yamldotnet|sharpcompress|dotnetty.*|polly|dapper|ninject|autofac.*|unity\..*|"
+     r"prism.*|mahapps.*|materialdesign.*|livecharts.*|oxyplot.*|caliburn.*|reactiveui.*|websocket.*|"
+     r"quartz|humanizer|fluentvalidation|mediatr|hardcodet.*|gongsolutions.*|xceed.*|telerik.*|devexpress.*|"
+     r"syncfusion.*|infragistics.*|sqlite.*|bouncycastle.*|nvapi.*|discordrpc|discord-rpc)\.dll$",
      "well-known .NET library"),
 ]
 _KNOWN = [(re.compile(rx), label) for rx, label in KNOWN_FILES]

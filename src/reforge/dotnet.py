@@ -143,6 +143,27 @@ def sources(path: str) -> str:
     return out
 
 
+def compiled_markup(path: str) -> int:
+    """How many user-interface files stayed in compiled (BAML) form in the decompiled output."""
+    root = long_path(sources(path))
+    return sum(1 for _b, _d, names in os.walk(root) for n in names if n.lower().endswith(".baml"))
+
+
+def looks_obfuscated(path: str) -> str:
+    """A warning when the type names look machine-scrambled, else an empty string."""
+    try:
+        names = [t["name"].split(".")[-1] for t in types(path) if not t["generated"]]
+    except TargetError:
+        return ""
+    if len(names) < 20:
+        return ""
+    odd = sum(1 for n in names if len(n) <= 2 or not n.isascii() or not re.match(r"[A-Za-z_]", n))
+    if odd >= 0.3 * len(names):
+        return (f"{odd} of {len(names)} type names are one or two characters or not plain text: the "
+                "program was probably obfuscated, so the decompiled code will be hard to read")
+    return ""
+
+
 def embedded_assemblies(path: str) -> list[str]:
     """.NET assemblies stored inside this one as resources (how some games ship their libraries)."""
     root = long_path(sources(path))
@@ -195,13 +216,17 @@ def unbundle(path: str) -> list[str]:
 
 
 def source_files(path: str) -> list[tuple[str, int]]:
-    """(relative path, line count) of every decompiled source file, excluding build boilerplate."""
+    """(relative path, line count) of every decompiled source file, excluding build boilerplate.
+
+    C# files, and the XAML files ILSpy writes for a WPF program's compiled
+    user-interface markup.
+    """
     root = long_path(sources(path))
     out = []
     for base, dirs, names in os.walk(root):
         dirs[:] = [d for d in dirs if d not in ("Properties", "obj", "bin")]
         for n in sorted(names):
-            if n.endswith(".cs") and n != "AssemblyInfo.cs":
+            if n.lower().endswith((".cs", ".xaml")) and n != "AssemblyInfo.cs":
                 full = os.path.join(base, n)
                 with open(full, encoding="utf-8", errors="replace") as fh:
                     count = sum(1 for _ in fh)

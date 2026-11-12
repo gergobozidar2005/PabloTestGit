@@ -617,8 +617,12 @@ def dotnet_types(path: str, pattern: str = "", offset: int = 0, limit: int = 80)
     rows = [{k: v for k, v in t.items() if k != "generated"} for t in dotnet.types(path)
             if not t["generated"] and (rx is None or rx.search(t["name"]))]
     chunk, note = _page(rows, offset, limit)
-    return {"paging": note, "decompiler": dotnet.find_ilspy() or "not installed (dotnet tool install -g ilspycmd)",
-            "types": chunk}
+    out = {"paging": note, "decompiler": dotnet.find_ilspy() or "not installed (dotnet tool install -g ilspycmd)",
+           "types": chunk}
+    warn = dotnet.looks_obfuscated(path)
+    if warn:
+        out["warning"] = warn
+    return out
 
 
 @tool(

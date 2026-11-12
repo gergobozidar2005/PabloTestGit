@@ -536,3 +536,26 @@ def test_tail_calls_and_function_tables_count_in_the_call_graph():
     ranges = t.function_ranges()
     assert ranges and all(lo < hi for lo, hi in ranges)
     assert not any(lo < g < hi for g in idx.guessed for lo, hi in ranges)   # no guessed start inside a known function
+
+
+def test_embedded_third_party_libraries_are_left_out_and_markup_is_listed(tmp_path):
+    """An embedded assembly from another vendor is not queued; XAML files count as source."""
+    import shutil
+
+    from reforge import dotnet, inventory
+    from reforge.binary import long_path
+
+    assert inventory.known_library("Terraria.Libraries.CsvHelper.CsvHelper.dll") == "well-known .NET library"
+    if dotnet.find_ilspy() is None:
+        pytest.skip("needs ilspycmd")
+    exe = tmp_path / "MiniQuest.exe"
+    shutil.copy(os.path.join(FIX, "MiniQuest.exe"), exe)
+    files = dict(dotnet.source_files(str(exe)))
+    assert set(files) == {"MiniQuest/Hero.cs", "MiniQuest/Program.cs"} and dotnet.compiled_markup(str(exe)) == 0
+    # what ILSpy writes for a WPF window, placed in the decompiled output by hand
+    root = long_path(dotnet.sources(str(exe)))
+    with open(os.path.join(root, "MiniQuest", "MainWindow.xaml"), "w", encoding="utf-8") as fh:
+        fh.write('<Window Title="Device Hub">\n  <Button Content="Apply" Click="OnApply" />\n</Window>\n')
+    assert dict(dotnet.source_files(str(exe)))["MiniQuest/MainWindow.xaml"] == 3
+    assert 'Click="OnApply"' in dotnet.read_source(str(exe), "MiniQuest/MainWindow.xaml")["code"]
+    assert dotnet.looks_obfuscated(str(exe)) == ""

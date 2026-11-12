@@ -149,8 +149,16 @@ def _plan_module(path: str, kind: str, scope: str) -> tuple[list[str], dict[str,
             with open(os.path.join(long_path(dotnet.sources(path)), *name.split("/")),
                       encoding="utf-8", errors="replace") as fh:
                 units += [f"{name}#{k}" for k in range(len(_slices(fh.read())))]
-        return units, {"source_files": len(files), "lines": sum(n for _f, n in files),
-                       "sources": dotnet.sources(path)}
+        found = {"source_files": len(files), "lines": sum(n for _f, n in files),
+                 "sources": dotnet.sources(path)}
+        warn = dotnet.looks_obfuscated(path)
+        if warn:
+            found["note"] = warn
+        baml = dotnet.compiled_markup(path)
+        if baml:
+            found["note"] = (found.get("note", "") + f" {baml} user-interface files are still in compiled "
+                             "(BAML) form and were not turned back into XAML.").strip()
+        return units, found
     if kind == "js":
         units = []
         scripts = [e for e in asar.own_scripts(path) if not e["path"].endswith(".json") or e["size"] < 20000]
@@ -258,10 +266,20 @@ def work_plan(target: str, project: str, scope: str = "program", include_librari
         add_file(path, m["path"], m["type"])
         if m["type"] == "dotnet" and modules and modules[-1]["path"] == path:
             # some programs (Terraria is one) keep their own libraries inside the main assembly
+            host = inventory.version_info(path)
             for inside in dotnet.embedded_assemblies(path):
                 base = os.path.basename(inside)
-                if include_libraries or not inventory.known_library(base):
-                    add_file(inside, f"{m['path']} > {base}", "dotnet")
+                if not include_libraries:
+                    if inventory.known_library(base):
+                        continue
+                    vi = inventory.version_info(inside)
+                    same = {vi["company"].lower(), vi["product"].lower()} & \
+                        {host["company"].lower(), host["product"].lower()} - {""}
+                    if (vi["company"] or vi["product"]) and (host["company"] or host["product"]) and not same:
+                        problems.append(f"{m['path']} > {base}: left out as third-party "
+                                        f"({vi['product'] or vi['company']}); include_libraries queues it")
+                        continue
+                add_file(inside, f"{m['path']} > {base}", "dotnet")
     if os.path.isdir(full) and inv.get("scripts"):
         units = []
         for rel in inv["scripts"]:
@@ -292,7 +310,9 @@ def work_plan(target: str, project: str, scope: str = "program", include_librari
             if f.get("note"):
                 note += "; " + f["note"]
         elif m["type"] == "dotnet":
-            note = f"{f['source_files']} C# files, {f['lines']:,} lines, decompiled to `{f['sources']}`"
+            note = f"{f['source_files']} source files, {f['lines']:,} lines, decompiled to `{f['sources']}`"
+            if f.get("note"):
+                note += "; " + f["note"]
         else:
             note = f"{f['scripts']} script files"
         md.append(f"| `{m['name']}` | {m['type']} | {len(m['units'])} | {note} |")
@@ -410,7 +430,8 @@ def work_next(project: str, count: int = 3, max_lines: int = 120, module: str = 
             used += cost
             parts = sum(1 for x in first["units"] if x.rpartition("#")[0] == name)
             items.append({"unit": f"{first['id']}|{u}", "module": first["name"],
-                          "type": "C# source" if first["type"] == "dotnet" else "script",
+                          "type": ("UI markup (XAML)" if name.lower().endswith(".xaml") else "C# source")
+                          if first["type"] == "dotnet" else "script",
                           "file": name, "part": f"{int(k) + 1} of {parts}", "code": text})
     out = {"remaining": len(todo), "of": len(_keys(state)), "module": first["name"], "units": items,
            "next": "call work_submit for each unit, then work_next again"}
