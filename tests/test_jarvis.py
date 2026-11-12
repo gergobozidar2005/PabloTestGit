@@ -482,7 +482,7 @@ def test_embedded_assemblies_single_file_programs_and_loose_scripts_are_studied(
     assert kinds == {"MiniQuest.exe": ("dotnet", True), "Launcher.exe": ("bundle", True)}
     assert inv["scripts"] == ["Content/init.lua"]                       # bundled third-party folders are left out
     assert inventory.version_info(str(root / "MiniQuest.exe")) == {
-        "company": "Mini Studio", "product": "MiniQuest", "description": "MiniQuest"}
+        "company": "Mini Studio", "product": "MiniQuest", "description": "MiniQuest", "copyright": ""}
     if dotnet.find_ilspy() is None:
         pytest.skip("needs ilspycmd")
     p = str(tmp_path / "proj")
@@ -559,3 +559,31 @@ def test_embedded_third_party_libraries_are_left_out_and_markup_is_listed(tmp_pa
     assert dict(dotnet.source_files(str(exe)))["MiniQuest/MainWindow.xaml"] == 3
     assert 'Click="OnApply"' in dotnet.read_source(str(exe), "MiniQuest/MainWindow.xaml")["code"]
     assert dotnet.looks_obfuscated(str(exe)) == ""
+
+
+def test_toolchain_placeholders_do_not_decide_whose_code_a_file_is(tmp_path, monkeypatch):
+    """Drivers keep the Windows DDK's template strings; the copyright holder says who made them."""
+    from reforge import inventory
+
+    assert inventory._identity({"company": "Windows (R) Win 7 DDK provider", "product": "Windows (R) Win 7 DDK driver",
+                                "copyright": "Copyright (C) Razer2019"}) == {"company": "", "product": "", "holder": "Razer"}
+    assert inventory._identity({"company": "Razer", "product": "Svc", "copyright": "(c) Dysonics.  All rights reserved."}) == {
+        "company": "Razer", "product": "Svc", "holder": "Dysonics"}
+    assert inventory._identity({"copyright": "\u00a9 Microsoft Corporation. All rights reserved."})["holder"] == ""
+    info = {
+        "svc.exe": {"company": "Razer", "product": "RZSurroundService", "description": "svc",
+                    "copyright": "(c) Dysonics.  All rights reserved."},
+        "a.sys": {"company": "Windows (R) Win 7 DDK provider", "product": "Windows (R) Win 7 DDK driver",
+                  "description": "Razer Surround Driver", "copyright": "Copyright (C) Razer2019"},
+        "apo.dll": {"company": "Windows (R) Win 7 DDK provider", "product": "Windows (R) Win 7 DDK driver",
+                    "description": "APO", "copyright": "\u00a9 Microsoft Corporation. All rights reserved."},
+        "chromium.dll": {"company": "Google LLC", "product": "Chromium", "description": "x", "copyright": "Google"},
+    }
+    monkeypatch.setattr(inventory, "version_info", lambda path: dict(info[os.path.basename(path)]))
+    mods = [{"path": name, "module": "native", "what": "native Windows program (x86-64)", "size": 1}
+            for name in info]
+    inventory.ownership(str(tmp_path), mods)
+    got = {m["path"]: m["own"] for m in mods}
+    assert got == {"svc.exe": True, "a.sys": True, "apo.dll": True, "chromium.dll": False}
+    why = {m["path"]: m["why"] for m in mods}
+    assert "Razer" in why["a.sys"] and why["apo.dll"] == "no sign that it is a library or runtime"

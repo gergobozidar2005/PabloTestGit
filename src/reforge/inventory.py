@@ -201,9 +201,9 @@ def version_info(path: str) -> dict[str, str]:
                 for entry in table.entries:
                     found.setdefault(str(entry.key), str(entry.value).strip())
         return {"company": found.get("CompanyName", ""), "product": found.get("ProductName", ""),
-                "description": found.get("FileDescription", "")}
+                "description": found.get("FileDescription", ""), "copyright": found.get("LegalCopyright", "")}
     except Exception:
-        return {"company": "", "product": "", "description": ""}
+        return {"company": "", "product": "", "description": "", "copyright": ""}
 
 
 def _export_vote(path: str) -> str:
@@ -254,6 +254,26 @@ def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
 
 
+# strings that build tools fill in when the author did not: they say nothing about who wrote the file
+GENERIC = re.compile(
+    r"windows \(r\) win ?\d* ddk|windows \(r\) .*(ddk|wdk) (driver|provider)|microsoft.? windows.? operating system|"
+    r"microsoft corporation|visual studio|^(unknown|n/?a|none|company name|product name|your company)$|"
+    r"^\.?net$|^copyright$", re.IGNORECASE)
+
+
+def _identity(vi: dict[str, str]) -> dict[str, str]:
+    """Product, company and copyright holder as real names: toolchain placeholders removed."""
+    out = {k: ("" if GENERIC.search(vi.get(k, "")) else vi.get(k, "")) for k in ("company", "product")}
+    holder = re.sub(r"(?i)copyright|\(c\)|©|all rights reserved|\d{4}(\s*-\s*\d{4})?|[.,;]", " ", vi.get("copyright", ""))
+    holder = " ".join(w for w in holder.split() if w)
+    out["holder"] = "" if GENERIC.search(holder) or not holder else holder
+    return out
+
+
+def _holder_words(holder: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z]{4,}", holder.lower()) if w not in ("inc", "corp", "ltd", "llc", "all")}
+
+
 def known_library(name: str) -> str:
     """The well-known runtime or library a file name stands for, if any.
 
@@ -297,7 +317,8 @@ def ownership(root: str, modules: list[dict[str, Any]]) -> None:
             if label:
                 m["own"], m["why"] = False, label
         if m["what"].startswith(("native Windows", ".NET")):
-            info[m["path"]] = version_info(full)
+            info[m["path"]] = _identity(version_info(full))
+            info[m["path"]]["description"] = version_info(full)["description"]
     managed = {m["path"].lower().rsplit(".", 1)[0] for m in modules if m["module"] == "dotnet"}
     for m in modules:  # .NET Core ships a small native launcher next to each application assembly
         stem, _, ext = m["path"].lower().rpartition(".")
@@ -307,7 +328,8 @@ def ownership(root: str, modules: list[dict[str, Any]]) -> None:
             m["own"], m["why"] = False, ".NET launcher stub (the code is in the .dll of the same name)"
     # the program's identity: what its own modules, or failing that its main executables, declare
     anchors = [m for m in modules if m["own"]]
-    if not any(info.get(m["path"], {}).get("product") or info.get(m["path"], {}).get("company") for m in anchors):
+    if not any(info.get(m["path"], {}).get("product") or info.get(m["path"], {}).get("company")
+               or info.get(m["path"], {}).get("holder") for m in anchors):
         undecided = [m for m in modules if m["own"] is None and m["path"].lower().endswith(".exe")
                      and "microsoft" not in info.get(m["path"], {}).get("company", "").lower()]
         if undecided:
@@ -315,20 +337,27 @@ def ownership(root: str, modules: list[dict[str, Any]]) -> None:
             anchors = [m for m in undecided if m["path"].count("/") == depth]
     products = {_norm(info[m["path"]]["product"]) for m in anchors if info.get(m["path"], {}).get("product")}
     companies = {_norm(info[m["path"]]["company"]) for m in anchors if info.get(m["path"], {}).get("company")}
+    holders = set().union(*(_holder_words(info[m["path"]]["holder"]) for m in anchors if info.get(m["path"])), set())
     products.discard("")
     companies.discard("")
+    # a company name also appears in the copyright line and in file names: "Razer" in "Razer2019" and "RZ..."
+    holders |= {w for c in companies for w in re.findall(r"[a-z]{4,}", c)}
     for m in modules:
         if m["own"] is not None:
             continue
         vi = info.get(m["path"], {})
         product, company = _norm(vi.get("product", "")), _norm(vi.get("company", ""))
+        mine = _holder_words(vi.get("holder", "")) & holders
         if (product and product in products) or (company and company in companies):
             m["own"], m["why"] = True, "declares the same product or company as the main program"
+        elif mine:
+            m["own"], m["why"] = True, f"its copyright line names {sorted(mine)[0].capitalize()}, as the main program does"
         elif "microsoft" in company:
             m["own"], m["why"] = False, "Microsoft component"
-        elif (product or company) and (products or companies):
+        elif (product or company or vi.get("holder")) and (products or companies or holders):
             m["own"] = False
-            m["why"] = "third-party: " + (vi.get("product") or vi.get("description") or vi.get("company"))
+            m["why"] = "third-party: " + (vi.get("product") or vi.get("company") or vi.get("holder")
+                                          or vi.get("description"))
         else:
             lib = _export_vote(os.path.join(root, *m["path"].split("/"))) if m["module"] == "native" else ""
             base = os.path.basename(m["path"]).lower()
